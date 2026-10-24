@@ -1,0 +1,61 @@
+<script setup>
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import AppIcon from './AppIcon.vue'
+import MarkdownContent from './MarkdownContent.vue'
+import { fileUrl, documentUrl, pdfPageUrl } from '../api'
+const props = defineProps({ open: Boolean, mobile: Boolean, source: { type: Object, required: true }, reviewedAt: String, indexedAt: String })
+const emit = defineEmits(['close'])
+const dialog = ref(null)
+const sourceHost = computed(() => {
+  try { return new URL(props.source.url).hostname }
+  catch { return '未提供来源网址' }
+})
+function dateTime(value) {
+  return value ? new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Shanghai' }).format(new Date(value)) : '未提供'
+}
+let previousFocus = null
+watch(() => [props.open, props.mobile, props.source], async ([open, mobile, source], previous = []) => {
+  if (open && (!previous[0] || source !== previous[2])) previousFocus = document.activeElement
+  await nextTick()
+  if (!open || !dialog.value) return
+  if (mobile && !dialog.value.open) dialog.value.showModal()
+  else if (!mobile) dialog.value.querySelector('button')?.focus()
+}, { immediate: true })
+function closed() {
+  emit('close')
+  nextTick(() => {
+    if (previousFocus?.isConnected && previousFocus !== document.body) previousFocus.focus()
+    else document.getElementById('question')?.focus()
+  })
+}
+function backdrop(event) {
+  if (!props.mobile || event.target !== dialog.value) return
+  const r = dialog.value.getBoundingClientRect()
+  if (event.clientX < r.left || event.clientX > r.right || event.clientY < r.top || event.clientY > r.bottom) closed()
+}
+function keydown(event) {
+  if (props.open && !props.mobile && event.key === 'Escape' && !event.isComposing) {
+    event.preventDefault()
+    closed()
+  }
+}
+window.addEventListener('keydown', keydown)
+onBeforeUnmount(() => window.removeEventListener('keydown', keydown))
+</script>
+
+<template>
+  <component :is="mobile ? 'dialog' : 'aside'" v-if="open" ref="dialog" class="source-drawer" aria-labelledby="source-heading" @cancel.prevent="closed" @click="backdrop">
+    <div class="drawer-head"><h2 id="source-heading">来源详情</h2><button type="button" class="icon-button" aria-label="关闭来源详情" @click="closed"><AppIcon name="close" /></button></div>
+    <span class="badge">{{ source.source_kind === 'file' ? '上传资料' : '官方网页' }}</span>
+    <h2 class="source-title">{{ source.title }}</h2>
+    <div class="source-meta"><p>来源：{{ source.source_kind === 'file' ? source.file_name : sourceHost }}</p><p>发布时间：{{ source.published_at || '未提供' }}</p><p>首次收录：{{ dateTime(source.collected_at) }}</p><template v-if="indexedAt"><p>{{ source.locator }}</p><p v-if="source.admission_year">招生年度：{{ source.admission_year }}（标题标示）</p><p>索引准备：{{ dateTime(indexedAt) }}</p></template><p v-else>答案复核：{{ dateTime(reviewedAt) }}</p></div>
+    <p v-if="!indexedAt && source.locator" class="source-meta">{{ source.locator }}</p>
+    <hr class="rule"><h3>{{ indexedAt ? '检索依据的摘录' : '回答所依据的摘录' }}</h3><p v-if="indexedAt && source.context" class="source-meta">所属上文（原文）：{{ source.context }}</p><div class="preview-box faq-excerpt"><MarkdownContent :content="source.excerpt" trim-navigation /></div>
+    <div class="source-actions">
+      <a v-if="pdfPageUrl(source)" class="button primary" :href="pdfPageUrl(source)" target="_blank" rel="noopener noreferrer">查看原件第{{ source.page_number }}页</a>
+      <template v-if="fileUrl(source)"><a class="button primary" :href="fileUrl(source)" download>下载原件</a><a class="button" :href="`#materials/${source.document_id}`" @click="closed">查看资料正文</a></template>
+      <a v-else-if="documentUrl(source.url)" class="button primary" :href="documentUrl(source.url)" target="_blank" rel="noopener noreferrer">打开官方原文</a>
+    </div>
+    <p v-if="source.page_number" class="source-meta">对应原件第 {{ source.page_number }} 页；查看器打开该页的单页视图，显示 1/1。下载可取得完整原件。</p>
+  </component>
+</template>
