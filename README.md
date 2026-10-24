@@ -36,6 +36,6 @@ Vue 3 / Vite、FastAPI、PostgreSQL / pgvector、BM25、LangGraph / LangChain、
 
 部分P3.3源码历史上位于work/，本次通过白名单纳入归档，保留现有路径；运行材料仍忽略。Git保存代码，不代替数据库、原件、账本及同步状态的一致备份。
 
-本轮完成源码归档整理，未创建正式Git仓库、提交、标签或推送。根VERSION为产品归档版本；后端旧APP_VERSION为阶段兼容字段。
+2026-10-24已推送到[GitHub私有仓库](https://github.com/blizzard9272/BJUT-agent)。初版标签`v0.1.0`对应246文件的原始源码归档；后续文档及功能迭代在`main`继续。根VERSION为产品版本，后端旧APP_VERSION为阶段兼容字段。
 
 原README完整保存在[历史说明](docs/history/README_before_v0.1.0.md)，旧阶段命令及相对链接仅作历史参考，以当前文档为准。

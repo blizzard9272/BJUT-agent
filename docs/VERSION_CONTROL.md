@@ -4,7 +4,7 @@
 
 产品源码版本记录在根目录`VERSION`，本次为`0.1.0`。旧后端`APP_VERSION`是阶段兼容字段，与产品版本不同；本次没有为了对齐数字修改运行时版本。
 
-当前任务整理源码和归档范围；不创建正式仓库、不暂存、不提交、不创建标签、不推送。现有应用和浏览器不重载。
+2026-10-24按用户新授权完成Git初始化、首次提交、`v0.1.0`注释标签及GitHub推送，替代此前仅归档不提交的阶段边界。远端为私有仓库`https://github.com/blizzard9272/BJUT-agent`，默认分支`main`，本地跟踪`origin/main`。现有应用和浏览器未重载。
 
 ## 纳入与排除
 
@@ -25,7 +25,7 @@ python docs/maintenance/archive_source.py --output work/releases/my-source-snaps
 
 工具检查关键源码遗漏、私有路径误纳入、异常大文件、常见凭据字面量及大小写路径冲突，报告只列路径/类别/计数，不打印匹配秘密。该检查不是对所有形式秘密的完备证明；首次提交仍需人工查看候选清单。输出含源码ZIP、SHA256、逐文件清单与检查报告，不含数据库恢复包。
 
-## 首次本地提交（后续明确安排时执行）
+## 首次提交参考（已经完成，无需重复初始化）
 
 ```powershell
 git init -b main
@@ -38,7 +38,22 @@ git commit -m "chore: archive v0.1.0 personal preview"
 git tag v0.1.0
 ```
 
-上述命令是下一阶段步骤，本次未执行。已有文件被Git跟踪后，忽略规则不能自动取消跟踪；工具检查已跟踪文件有助于拦截错误范围。
+上述首次提交与标签已完成，标签指向`d7fdaf01b2ce143364bc5a7757fc396c5a002380`，已与原始源码ZIP逐文件核对。之后的文档状态更新单独提交，不移动初版标签。已有文件被Git跟踪后，忽略规则不能自动取消跟踪；工具检查已跟踪文件有助于拦截错误范围。
+
+## 日常迭代
+
+在项目根目录操作，每次只暂存本轮实际改动的源码或文档：
+
+```powershell
+git status --short
+python docs/maintenance/archive_source.py --check
+git add -- <本轮修改的文件路径>
+git diff --cached --stat
+git commit -m "描述本轮改动"
+git push origin main
+```
+
+已有`v0.1.0`标签保持不变。下一版本完成独立验收后再新建版本标签；不强推、不为了让Git干净清除数据库或运行材料。
 
 ## 后续迭代
 
