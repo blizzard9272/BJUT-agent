@@ -41,7 +41,14 @@ service = PersonalService(HOME, target)
 bind_service(service)
 runtime_info = {'release': 'P3.3', 'local_model_only': True,
                 'external_allowed': False, 'embedding_provider_calls': False,
-                'portal_tools': True, 'portal_private_state': 'local_only'}
+                'portal_tools': True, 'portal_private_state': 'local_only',
+                'retrieval_pipeline': {'version': 'p33-grounded-hybrid-v4',
+                    'keyword': 'bm25plus', 'embedding': 'qwen3-embedding:0.6b',
+                    'embedding_dimensions': 1024, 'fusion': 'rrf_document_k60',
+                    'reranker': None, 'automatic_portal_collection': False,
+                    'parent_read': 'bounded_by_intent', 'answer_context_tokens': 8192,
+                    'max_output_tokens': 1800, 'max_request_seconds': 300,
+                    'generation_schema': 'bounded-citations-v1'}}
 app = create_app(target, frontend_dist=Path(runtime['frontend_dist']), runtime_info=runtime_info)
 app.include_router(make_router(service, target))
 app.state.p33 = service

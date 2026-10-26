@@ -228,7 +228,8 @@ def _ask(query,db_path,history,*,request_id,thread_id,explicit_retry):
                     require_model(db_path)
                     result=json.loads(row['result_json']);validate_sources(result['sources'],db_path,external_fresh=True)
                     validate_sources(result['retrieval']['hits'],db_path)
-                    if local:result['retrieval'].update(retrieval_mode='bm25',embedding_status='embedding_disabled',embedding_usage={})
+                    if local and result['retrieval'].get('retrieval_mode') != 'hybrid':
+                        result['retrieval'].update(retrieval_mode='bm25',embedding_status='embedding_disabled',embedding_usage={})
                     result['agent']['reused_completed']=True;result['agent']['budget']=budget.snapshot();return result
                 if explicit_retry: store.retry(request_id)
                 deadline=store.started(request_id)
@@ -260,7 +261,8 @@ def _ask(query,db_path,history,*,request_id,thread_id,explicit_retry):
                 persistence='postgresql' if store else 'ephemeral-test',nodes=data['trace'],tool_rounds=data['rounds'],planning_calls=data['plan_calls'],formatting_calls=data['format_calls'])
             if local:
                 result['agent'].update(model_location='local',local_model_requests=result['agent']['model_requests'],cloud_model_requests=0)
-                result['retrieval'].update(retrieval_mode='bm25',embedding_status='embedding_disabled',embedding_usage={})
+                if result['retrieval'].get('retrieval_mode') != 'hybrid':
+                    result['retrieval'].update(retrieval_mode='bm25',embedding_status='embedding_disabled',embedding_usage={})
             if store:store.completed(request_id,result)
             return result
     except StepUncertain as error:

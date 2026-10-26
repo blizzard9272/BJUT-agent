@@ -86,13 +86,16 @@ def test_multiple_subject_format_uses_isolated_evidence_and_real_step_keys():
     def model(state,key,messages,*args,**kwargs):
         payload=json.loads(messages[1]['content']);calls.append((key,payload))
         refs=[row['key'] for row in payload['evidence']]
-        return SimpleNamespace(tool_calls=[],content=json.dumps({'paragraphs':[{'text':'Synthetic supported summary','citations':[refs[0]]}],'unknowns':[]}))
+        value={'paragraphs':[{'text':'Synthetic supported summary','citations':[refs[0]]}],'unknowns':[]}
+        if ':review:' in key:
+            value['assessment']={'relevant':True,'evidence_sufficient':True,'supported':True,'essential_coverage':True,'issues':[]}
+        return SimpleNamespace(tool_calls=[],content=json.dumps(value))
     workflow=SimpleNamespace(counts=lambda s:{'formatting':0},store=None,model=model)
     state={'query':'分别总结《Synthetic A》和《Synthetic B》','format_calls':0,'evidence':[
-        {'title':'Synthetic A','key':'L1','excerpt':'Synthetic A evidence'},
-        {'title':'Synthetic B','key':'L2','excerpt':'Synthetic B evidence'}]}
+        {'document_id':1,'title':'Synthetic A','key':'L1','excerpt':'Synthetic A evidence'},
+        {'document_id':2,'title':'Synthetic B','key':'L2','excerpt':'Synthetic B evidence'}]}
     rag_graph.Workflow.format(workflow,state)
-    assert [key for key,_ in calls]==['format','format:subject:1']
-    assert [[row['key'] for row in payload['evidence']] for _,payload in calls]==[['L1'],['L2']]
+    assert [key for key,_ in calls]==['format:document:0','format:review:0','format:document:1','format:review:1']
+    assert [[row['key'] for row in payload['evidence']] for _,payload in calls]==[['L1'],['L1'],['L2'],['L2']]
     assert [p['citations'] for p in json.loads(state['answer'])['paragraphs']]==[['L1'],['L2']]
-    assert state['format_calls']==2
+    assert state['format_calls']==4

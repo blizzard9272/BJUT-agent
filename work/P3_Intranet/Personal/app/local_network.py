@@ -26,7 +26,7 @@ def install(log_path: Path):
     original_getaddrinfo = socket.getaddrinfo
     original_pair = socket.socketpair
     making_pair = ContextVar('p33_socketpair', default=False)
-    allowed_ports = {55432, 11435, 18106}
+    allowed_ports = {55432, 11435, 18106, 18107}
 
     def record(kind, address, allowed):
         with lock:
@@ -80,9 +80,12 @@ def install(log_path: Path):
         api = (request.url.host == '127.0.0.1' and request.url.port == 18106
                and request.method == 'POST' and request.url.path.startswith('/v1/'))
         ollama = (url in {'http://127.0.0.1:11435/api/tags', 'http://127.0.0.1:11435/api/show',
-                          'http://127.0.0.1:11435/api/chat'}
-                  and (request.method, request.url.path) in {('GET', '/api/tags'), ('POST', '/api/show'), ('POST', '/api/chat')})
-        ok = api or ollama
+                          'http://127.0.0.1:11435/api/chat', 'http://127.0.0.1:11435/api/embed'}
+                  and (request.method, request.url.path) in {('GET', '/api/tags'), ('POST', '/api/show'), ('POST', '/api/chat'), ('POST', '/api/embed')})
+        reranker = (url == 'http://127.0.0.1:18107/reranking' and request.method == 'POST'
+                    or url == 'http://127.0.0.1:18107/props' and request.method == 'GET'
+                    or url == 'http://127.0.0.1:18107/tokenize' and request.method == 'POST')
+        ok = api or ollama or reranker
         record('http:' + request.method, url, ok)
         if not ok:
             raise ModelError('space_egress_denied')

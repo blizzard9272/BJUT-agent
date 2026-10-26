@@ -96,16 +96,19 @@ def call(target,messages,choice,json_mode,schemas):
         from data_domains import check_request
         check_request(target,step['request_id'])
         counts=local_counts(target,step['request_id'])
+        from data_domains import policy
+        personal = (policy(target) or {}).get('data_domain') == 'internal_personal'
         subject_format = bool(__import__('re').fullmatch(r'format:subject:[1-4]', step['key']))
         complete_list_retry = step['key'] == 'format:complete-list-retry'
-        if subject_format or complete_list_retry:
-            from data_domains import policy
-            if (policy(target) or {}).get('data_domain') != 'internal_personal':
+        reading_step = bool(__import__('re').fullmatch(r'format:read:[0-9]', step['key']))
+        grounded_step = bool(__import__('re').fullmatch(r'format:(?:document|review|repair):[0-3]', step['key']))
+        if subject_format or complete_list_retry or reading_step or grounded_step:
+            if not personal:
                 raise ModelError('rag_turn_limit')
-        stage_key = step['key'] if subject_format or complete_list_retry else 'format'
+        stage_key = step['key'] if subject_format or complete_list_retry or reading_step or grounded_step else 'format'
         stage=[r for r in counts if (r['step_key'].startswith('plan:') if step['key'].startswith('plan:')
                                     else r['step_key']==stage_key)]
-        if sum(r['n'] for r in counts)>=7 or sum(r['n'] for r in stage)>=(6 if step['key'].startswith('plan:') else 1):
+        if sum(r['n'] for r in counts)>=(15 if personal else 7) or sum(r['n'] for r in stage)>=(6 if step['key'].startswith('plan:') else 1):
             raise ModelError('rag_turn_limit')
         rows=[];names={}
         for m in messages:
@@ -118,13 +121,46 @@ def call(target,messages,choice,json_mode,schemas):
             if m['role']=='tool':row['tool_name']=names[m['tool_call_id']]
             rows.append(row)
         body={'model':MODEL,'messages':rows,'stream':False,'think':False,'keep_alive':'5m',
-              'options':{'num_ctx':8192,'num_batch':128,'num_predict':900,'temperature':0.1,'seed':32}}
+              'options':{'num_ctx':8192,'num_batch':128,'num_predict':1800 if personal else 900,'temperature':0.1,'seed':32}}
+        if personal:
+            body.update(truncate=False, shift=False)
         if schemas and choice!='none':
             body['tools']=schemas if not isinstance(choice,dict) else [s for s in schemas if s['function']['name']==choice['function']['name']]
         if isinstance(choice,dict):
             rows[-1]['content'] += ('\n\n本轮操作要求：先实际调用local_search，再回答。历史对话中的答案不能替代本轮检索。'
                 '若问题承接上文，先从历史对话还原主题，把明确的主题名称放入query。现在只调用工具，不直接输出答案。')
-        if json_mode:body['format']='json'
+        if json_mode:
+            body['format']='json'
+            if personal:
+                allowed = set()
+                def collect_keys(value):
+                    if isinstance(value, dict):
+                        if isinstance(value.get('key'), str): allowed.add(value['key'])
+                        for child in value.values(): collect_keys(child)
+                    elif isinstance(value, list):
+                        for child in value: collect_keys(child)
+                try: collect_keys(json.loads(rows[-1]['content']))
+                except (ValueError, TypeError): pass
+                citation_item = {'type':'string', **({'enum':sorted(allowed)} if allowed else {})}
+                # Constrain the wire shape as well as the prompt. In particular,
+                # reading notes cannot grow into an unbounded draft answer.
+                body['format']={'type':'object','properties':{
+                    'paragraphs':{'type':'array','maxItems':2 if reading_step else 8,'items':{
+                        'type':'object','properties':{
+                            'text':{'type':'string','maxLength':300 if reading_step else 1000},
+                            'citations':{'type':'array','minItems':1,'maxItems':12,'items':citation_item}},
+                        'required':['text','citations'],'additionalProperties':False}},
+                    'unknowns':{'type':'array','maxItems':2,'items':{'type':'string','maxLength':150}}},
+                    'required':['paragraphs','unknowns'],'additionalProperties':False}
+                if grounded_step and step['key'].startswith(('format:review:', 'format:repair:')):
+                    body['format']['properties']['assessment'] = {
+                        'type':'object', 'properties':{
+                            'relevant':{'type':'boolean'}, 'evidence_sufficient':{'type':'boolean'},
+                            'supported':{'type':'boolean'}, 'essential_coverage':{'type':'boolean'},
+                            'issues':{'type':'array','maxItems':5,'items':{'type':'string','maxLength':120}}},
+                        'required':['relevant','evidence_sufficient','supported','essential_coverage','issues'],
+                        'additionalProperties':False}
+                    body['format']['required'].append('assessment')
         payload=json.dumps(body,ensure_ascii=False,separators=(',',':')).encode()
         # Conservative Chinese/ASCII character bound as well as hard runtime context.
         if len(payload)>38000 or sum(len(m['content']) for m in rows)>10500:raise ModelError('rag_context_limit')
@@ -133,13 +169,19 @@ def call(target,messages,choice,json_mode,schemas):
             c.exec_driver_sql('''INSERT INTO p32_local_calls(id,request_id,step_key,attempt,model,digest,endpoint,status,payload_sha256,payload_bytes,started_at)
                 VALUES(%s,%s,%s,%s,%s,%s,%s,'started',%s,%s,%s)''',
                 (ident,step['request_id'],step['key'],step['attempt'],MODEL,config['digest'],ENDPOINT,sha256(payload).hexdigest(),len(payload),time.time()))
-        with httpx.Client(trust_env=False,follow_redirects=False,timeout=httpx.Timeout(timeout_seconds(45),connect=3)) as c:
+        with httpx.Client(trust_env=False,follow_redirects=False,timeout=httpx.Timeout(timeout_seconds(120 if personal else 45),connect=3)) as c:
             check_request(target,step['request_id'])
             if route(target)!=config:raise ModelError('space_state_stale')
             with c.stream('POST',ENDPOINT+'/api/chat',json=body) as response:
                 if response.status_code!=200:raise ModelError('local_model_unavailable')
                 data=json.loads(read_limited(response,160000,'local_model_invalid_response'))
-        if not data.get('done') or data.get('done_reason')=='length':raise ModelError('local_model_output_limit')
+        if not data.get('done') or data.get('done_reason')=='length':
+            if personal:
+                from pathlib import Path
+                failure=Path(__file__).resolve().parents[1]/'work/P3_Intranet/Personal/private/answer-failures'
+                failure.mkdir(parents=True,exist_ok=True)
+                (failure/(ident+'.json')).write_text(json.dumps(data,ensure_ascii=False),encoding='utf-8')
+            raise ModelError('local_model_output_limit')
         raw=data['message'];calls=[]
         for i,tc in enumerate(raw.get('tool_calls') or []):
             fn=tc['function']

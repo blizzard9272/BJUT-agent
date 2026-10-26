@@ -19,7 +19,7 @@
 |P3.3内网个人版|8094|本轮初版主要入口，本机模型和个人资料域|
 |P2公网RAG|8092|独立保留的公开资料应用，可能产生外部调用|
 
-Vue 3 / Vite、FastAPI、PostgreSQL / pgvector、BM25、LangGraph / LangChain、Ollama、Node / Playwright。个人域目前以BM25检索为主，禁止云端Embedding及模型兜底。
+Vue 3 / Vite、FastAPI、PostgreSQL / pgvector、BM25、LangGraph / LangChain、Ollama、Node / Playwright。个人域目前使用BM25＋本地Qwen3-Embedding混合检索，按问题补读正文并校验回答，禁止云端Embedding及模型兜底；当前配置与边界见[问答维护说明](docs/maintenance/p33-grounded-qa.md)。
 
 ## 开始使用
 

@@ -1,6 +1,9 @@
 <script setup>
+import { computed } from 'vue'
 import MarkdownContent from './MarkdownContent.vue'
-defineProps({ question: String, answer: Object, retrieval: Object, generated: Object, mode: String, loading: Boolean, error: String, checking: Boolean })
+import { buildAnswerPresentation } from '../answerPresentation'
+const props = defineProps({ question: String, answer: Object, retrieval: Object, generated: Object, mode: String, loading: Boolean, error: String, checking: Boolean })
+const presentation = computed(() => buildAnswerPresentation(props.generated))
 defineEmits(['source', 'focus', 'copy', 'retry'])
 </script>
 
@@ -31,15 +34,17 @@ defineEmits(['source', 'focus', 'copy', 'retry'])
           </p>
           <p v-if="generated.retrieval?.embedding_status === 'm62_authorization_required'" class="source-meta" role="status">M6.2真实请求未授权，本次仅展示本地BM25依据；不会自动重试。</p>
           <p v-else-if="generated.retrieval?.embedding_status && !['ready', 'not_used', 'embedding_disabled', 'tracked_in_budget', 'space_egress_denied'].includes(generated.retrieval.embedding_status)" class="source-meta" role="status">语义检索暂不可用，本次使用关键词依据；未找到的同义问法可稍后重试。</p>
-          <section v-for="(paragraph, index) in generated.paragraphs" :key="index" class="generated-paragraph">
+          <p v-if="presentation.introduction" class="answer-overview">{{ presentation.introduction }}</p>
+          <section v-for="(paragraph, index) in presentation.paragraphs" :key="index" class="generated-paragraph" :class="{ 'subject-start': paragraph.subjectTitle }">
+            <p v-if="paragraph.subjectTitle" class="generated-subject-title"><strong>{{ paragraph.subjectTitle }}</strong></p>
             <p v-for="context in paragraph.scope_contexts" :key="context" class="source-meta">本段所属上文（原文）：{{ context }}</p>
             <MarkdownContent :content="paragraph.text" />
             <div class="paragraph-citations" aria-label="本段来源">
               <button v-for="id in paragraph.source_ids" :key="id" type="button" class="citation" :aria-label="`查看回答来源${id}`" :aria-busy="checking" @click="$emit('source', generated.sources.findIndex(source => source.citation_id === id))">[{{ id }}]</button>
             </div>
           </section>
-          <section v-if="generated.unknowns.length" class="answer-unknowns" aria-label="本轮资料未明确说明">
-            <p class="answer-unknowns-title">本轮检索到的资料未明确说明：</p>
+          <section v-if="generated.unknowns.length" class="answer-unknowns" aria-label="本轮资料范围与待确认事项">
+            <p class="answer-unknowns-title">本轮资料范围与待确认事项：</p>
             <ul><li v-for="(unknown, index) in generated.unknowns" :key="index">{{ unknown }}</li></ul>
           </section>
           <div class="answer-actions"><button v-if="generated.status === 'ok'" type="button" @click="$emit('copy')">复制答案</button><button v-if="generated.status === 'error' && !['internal_model_unconfigured', 'space_egress_denied', 'm62_authorization_required', 'm62_budget_exhausted'].includes(generated.error_code)" type="button" @click="$emit('retry')">重试回答</button></div>
@@ -67,3 +72,8 @@ defineEmits(['source', 'focus', 'copy', 'retry'])
     </article>
   </div>
 </template>
+
+<style scoped>
+.subject-start { margin-top: 1.25rem; }
+.generated-subject-title { margin: 0 0 0.625rem; line-height: 1.7; }
+</style>

@@ -187,6 +187,20 @@ def _portal_fingerprint(notice: dict) -> str:
         latest_published_at_raw=notice.get('latest_published_at_raw'))
 
 
+def portal_fingerprints(notice: dict) -> set[str]:
+    """Recompute supported historic hashes; never trust a stored hash alone."""
+    from portal_store import legacy_content_fingerprint, previous_content_fingerprint
+    return {_portal_fingerprint(notice), previous_content_fingerprint(
+        notice['title'],notice['body'],notice['normalized_url'],notice.get('department'),notice['category']),
+        legacy_content_fingerprint(notice['title'],notice['body'],notice['normalized_url'],
+            notice.get('department'),notice['category'],
+            notice.get('first_published_at').isoformat() if notice.get('first_published_at') else None,
+            notice.get('latest_published_at').isoformat() if notice.get('latest_published_at') else None,
+            list_published_at=notice.get('list_published_at').isoformat() if notice.get('list_published_at') else None,
+            first_published_at_raw=notice.get('first_published_at_raw'),
+            latest_published_at_raw=notice.get('latest_published_at_raw'))}
+
+
 def read_best_candidate(query: str, local: dict, target) -> dict | None:
     """Expand only the highest-ranked already-retrieved document."""
     from retrieval import validate_evidence
@@ -219,6 +233,59 @@ def read_best_candidate(query: str, local: dict, target) -> dict | None:
     return read
 
 
+def read_documents(query: str, local: dict, target) -> dict:
+    """Always load full current parent documents; split without dropping text.
+
+    Every segment has its original paragraph/page citation and a versioned
+    snapshot. No exhaustive-intent test gates this operation.
+    """
+    from retrieval import load_snapshot
+    from storage import get_document
+    from pdf_documents import document_pages
+    reads = {}
+    seen = set()
+    _, _, rows, _ = load_snapshot(target)
+    for _, hit in local.values():
+        if hit['document_id'] in seen:
+            continue
+        seen.add(hit['document_id'])
+        seed = read_best_candidate(query, {'base': ('L1', hit)}, target)
+        document = get_document(target, hit['document_id'])
+        body = document.get('body') or ''
+        pages = document_pages(document)
+        scopes = [(page['body'], page['page_number']) for page in pages if page['body']] if pages else [(body, None)]
+        for scope, page in scopes:
+            base = next((row for row in rows if row['document_id'] == hit['document_id']
+                         and row.get('page_number') == page), None)
+            if base is None:
+                raise ValueError('section_source_unavailable')
+            from retrieval import make_hit
+            document['status_revision'] = hit.get('status_revision', 0)
+            base_hit = make_hit(base, document, hit.get('score', 0), target)
+            offset = 0
+            while offset < len(scope):
+                end = min(len(scope), offset + 3500)
+                if end < len(scope):
+                    boundary = scope.rfind('\n', offset + 2200, end)
+                    if boundary > offset:
+                        end = boundary + 1
+                excerpt = scope[offset:end]
+                key = 'L' + str(len(reads) + 1)
+                read = dict(seed, citation_key=key, excerpt=excerpt,
+                            excerpt_sha256=body_sha256(excerpt), _base_hit=base_hit,
+                            strategy='whole_document' if len(scopes) == 1 and end == len(scope) and offset == 0 else 'full_document_segment',
+                            locator=(f'第{page}页；' if page else '') +
+                                    ('全文' if offset == 0 and end == len(scope) else f'完整阅读片段：字符{offset + 1}—{end}'),
+                            complete=True, required_items=[], offset=offset, end=end,
+                            parent_characters=len(body), page_number=page)
+                if needs_complete_read(query):
+                    read['required_items'] = _best_group(numbered_list_groups(excerpt), query, document['title'])
+                validate_read(read, target)
+                reads[key] = read
+                offset = end
+    return reads
+
+
 def validate_read(read: dict, target) -> None:
     """Revalidate the original retrieved chunk and the expanded source snapshot."""
     from retrieval import validate_evidence
@@ -239,6 +306,11 @@ def validate_read(read: dict, target) -> None:
     if (not document or not evidence_allowed(target, document)
             or not validate_snapshot(read, document)):
         raise ModelError('sources_changed')
+    if read.get('page_number') is not None:
+        from pdf_documents import document_pages
+        page = next((p for p in document_pages(document) or [] if p['page_number'] == read['page_number']), None)
+        if not page or read['excerpt'] not in page['body'] or base_hit.get('page_number') != read['page_number']:
+            raise ModelError('sources_changed')
     from portal_store import get_notice
     notice = get_notice(target, read['document_id'])
     if read.get('portal_fingerprint') is not None:

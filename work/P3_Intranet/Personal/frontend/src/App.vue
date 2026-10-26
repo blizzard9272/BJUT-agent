@@ -11,6 +11,7 @@ import UploadDocument from './components/UploadDocument.vue'
 import FaqWorkspace from './components/FaqWorkspace.vue'
 import PortalWorkspace from './components/PortalWorkspace.vue'
 import { readFaqs, readSearch, readAgentAnswer, resetAgentThread, sameSource, openPortalSource } from './api'
+import { copyableAnswerText } from './answerPresentation'
 
 const params = new URLSearchParams(window.location.search)
 const runtimeNotice = ref('')
@@ -240,7 +241,7 @@ async function generateAnswer(text, retry = false) {
   cancelAnswer()
   const version = answerVersion
   const controller = answerController = new AbortController()
-  const timeout = setTimeout(() => controller.abort('timeout'), /(?:最近|近)\s*两\s*天.*(?:汇总|总结|概览)|(?:汇总|总结|概览).*?(?:最近|近)\s*两\s*天/.test(text) ? 900000 : 120000)
+  const timeout = setTimeout(() => controller.abort('timeout'), /(?:最近|近)\s*两\s*天.*(?:汇总|总结|概览)|(?:汇总|总结|概览).*?(?:最近|近)\s*两\s*天/.test(text) ? 900000 : personalSpace.value ? 330000 : 120000)
   const history = conversation.value.slice(-4)
   const alreadyInHistory = history.length >= 2 && history[history.length - 2].role === 'user'
     && history[history.length - 2].content === submitted.value
@@ -368,7 +369,7 @@ function faqKeydown(event) {
 window.addEventListener('keydown', faqKeydown)
 async function copyAnswer() {
   await checkHistory()
-  const text = generated.value?.status === 'ok' ? generated.value.paragraphs.map(p => `${p.scope_contexts.map(context => `所属上文（原文）：${context}\n`).join('')}${p.text} ${p.source_ids.map(id => `[${id}]`).join('')}`).join('\n\n') : answer.value?.answer
+  const text = generated.value?.status === 'ok' ? copyableAnswerText(generated.value) : answer.value?.answer
   if (!text) return
   try { await navigator.clipboard.writeText(text); notify('答案已复制。') }
   catch { notify('复制失败，请手动选择答案文字复制。') }

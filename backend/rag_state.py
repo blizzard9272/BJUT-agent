@@ -102,8 +102,10 @@ class Store:
             result.append(turn)
         return result
     def started(self,request_id):
+        from data_domains import policy
+        duration = 300 if (policy(self.target) or {}).get('data_domain') == 'internal_personal' else 110
         with connect(self.target) as c:
-            row=c.execute("UPDATE p2_requests SET status='running',deadline=COALESCE(deadline,%s) WHERE request_id=%s RETURNING deadline",(time.time()+110,request_id)).fetchone()
+            row=c.execute("UPDATE p2_requests SET status='running',deadline=COALESCE(deadline,%s) WHERE request_id=%s RETURNING deadline",(time.time()+duration,request_id)).fetchone()
         return row['deadline']
     def retry(self,request_id):
         from data_domains import check_request

@@ -59,7 +59,7 @@ def health(port: int) -> dict | None:
         if value.get('release') != 'P3.3' or value.get('data_space', {}).get('data_domain') != 'internal_personal':
             return None
         return {'available': True, 'release': 'P3.3', 'personal_domain': True,
-                'external_allowed': value.get('external_allowed') is False,
+                'external_allowed': value.get('external_allowed'),
                 'local_model_only': value.get('local_model_only') is True}
     except Exception:
         return None
@@ -113,6 +113,9 @@ def start():
     # P3.3 owns only its application and collector. Verify the existing local
     # Ollama endpoint, but never start or reconfigure the shared P3.2 model unit.
     verify_model(model_route)
+    from local_retrieval import verify_embedding_model
+    verify_embedding_model()
+    # Hybrid QA uses the existing Ollama embedding model, with no CPU reranker.
     flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
     process = subprocess.Popen([str(PYTHON), '-u', str(SERVER)], cwd=str(HOME), env=clean_environment(),
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -154,6 +157,8 @@ def stop():
         if not terminate_owned_process(int(value['pid']), float(value['process_created_at']), PYTHON, SERVER):
             raise RuntimeError('server_stop_timeout') from None
     IDENTITY.unlink(missing_ok=True)
+    from reranker_runtime import stop as stop_reranker
+    stop_reranker()
     print(json.dumps({'stopped': True, 'owned_process': True})); return 0
 
 
