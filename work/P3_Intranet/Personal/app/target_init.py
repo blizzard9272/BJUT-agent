@@ -80,6 +80,8 @@ def initialize() -> dict:
     init_schema(target)
     from rag_state import setup
     setup(target)
+    from conversation_store import upgrade as upgrade_conversations
+    upgrade_conversations(target)
     run_id = ensure_budget_run(target, open_engine)
 
     runtime = HOME / 'runtime' / 'personal.json'

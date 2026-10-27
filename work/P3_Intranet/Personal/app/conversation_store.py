@@ -1,0 +1,233 @@
+"""Personal conversation catalogue; existing request receipts remain authoritative.
+
+Schema installation is an explicit administrative operation, never startup DDL.
+No model or collector is called by catalogue/history reads.
+"""
+from contextlib import contextmanager
+from copy import deepcopy
+from hashlib import sha256
+import json
+from pathlib import Path
+import time
+from uuid import uuid4
+
+from data_domains import policy, stamp, bind_request, check_request
+from llm_client import ModelError
+from rag_state import connect, Store, STATE_VERSION, MAX_THREADS, MAX_REQUESTS_PER_THREAD
+
+SCHEMA_VERSION = 1
+
+
+def personal_scope(target):
+    value = policy(target) or {}
+    if value.get('data_domain') != 'internal_personal' or value.get('external_allowed'):
+        raise ModelError('conversation_space_denied')
+    return value
+
+
+def title_for(query):
+    return ' '.join(query.split())[:40] or '新对话'
+
+
+def upgrade(target):
+    """Add catalogue and order keys, preserving every pre-existing row."""
+    scope = personal_scope(target)
+    with connect(target) as c, c.transaction():
+        c.execute('SELECT pg_advisory_xact_lock(6806192027)')
+        c.execute('''CREATE TABLE IF NOT EXISTS p33_conversation_schema (
+            singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL)''')
+        row = c.execute('SELECT version FROM p33_conversation_schema WHERE singleton=1').fetchone()
+        if row:
+            if row['version'] != SCHEMA_VERSION:
+                raise ModelError('conversation_schema_mismatch')
+            return
+        c.execute('''CREATE TABLE p33_conversations (
+            thread_id TEXT PRIMARY KEY REFERENCES p2_threads(thread_id), space_id TEXT NOT NULL,
+            title TEXT NOT NULL, updated_at DOUBLE PRECISION NOT NULL,
+            revision INTEGER NOT NULL DEFAULT 1, deleted_at DOUBLE PRECISION)''')
+        c.execute('''CREATE TABLE p33_conversation_turns (
+            request_id TEXT PRIMARY KEY REFERENCES p2_requests(request_id),
+            thread_id TEXT NOT NULL REFERENCES p33_conversations(thread_id),
+            turn_no INTEGER NOT NULL, client_token TEXT UNIQUE,
+            UNIQUE(thread_id,turn_no))''')
+        c.execute('CREATE INDEX p33_conversation_order ON p33_conversations(space_id,updated_at DESC,thread_id DESC)')
+        # Only adopt requests bound to this space and policy. Other IDs stay invisible.
+        rows = c.execute('''SELECT r.* FROM p2_requests r JOIN p3_request_spaces s USING(request_id)
+            WHERE s.space_id=%s AND s.policy_revision=%s ORDER BY r.created_at,r.request_id''',
+                         (scope['space_id'], scope['revision'])).fetchall()
+        counts = {}
+        for row in rows:
+            tid = row['thread_id']; counts[tid] = counts.get(tid, 0) + 1
+            c.execute('''INSERT INTO p33_conversations(thread_id,space_id,title,updated_at)
+                VALUES(%s,%s,%s,%s) ON CONFLICT(thread_id) DO UPDATE SET updated_at=EXCLUDED.updated_at''',
+                      (tid, scope['space_id'], title_for(row['query']), row['created_at']))
+            c.execute('INSERT INTO p33_conversation_turns(request_id,thread_id,turn_no) VALUES(%s,%s,%s)',
+                      (row['request_id'], tid, counts[tid]))
+        c.execute('INSERT INTO p33_conversation_schema VALUES(1,%s)', (SCHEMA_VERSION,))
+
+
+class Conversations:
+    def __init__(self, target):
+        self.target = Path(target).resolve()
+
+    def ready(self):
+        scope = personal_scope(self.target)
+        with connect(self.target) as c:
+            exists = c.execute("SELECT to_regclass('public.p33_conversation_schema') AS t").fetchone()['t']
+            row = c.execute('SELECT version FROM p33_conversation_schema WHERE singleton=1').fetchone() if exists else None
+        if not row or row['version'] != SCHEMA_VERSION:
+            raise ModelError('conversation_migration_required')
+        return scope
+
+    @contextmanager
+    def lease(self, thread_id):
+        # Separate from the graph's own lock: encompasses validation and execution.
+        key = int.from_bytes(sha256(('p33-conversation:' + thread_id).encode()).digest()[:8], 'big', signed=True)
+        with connect(self.target) as c:
+            if not c.execute('SELECT pg_try_advisory_lock(%s) AS ok', (key,)).fetchone()['ok']:
+                raise ModelError('rag_thread_busy')
+            try:
+                yield
+            finally:
+                c.execute('SELECT pg_advisory_unlock(%s)', (key,))
+
+    def executing(self, tid):
+        try:
+            with self.lease(tid):
+                return False
+        except ModelError as error:
+            if error.code != 'rag_thread_busy':
+                raise
+            return True
+
+    def _thread(self, c, tid, scope):
+        row = c.execute('SELECT * FROM p33_conversations WHERE thread_id=%s AND space_id=%s AND deleted_at IS NULL',
+                        (tid, scope['space_id'])).fetchone()
+        if not row:
+            raise ModelError('rag_thread_unknown')
+        return row
+
+    def listing(self, before=None, limit=30):
+        scope = self.ready()
+        with connect(self.target) as c:
+            params = [scope['space_id']]
+            condition = ''
+            if before:
+                # Stable ID cursor; timestamps remain server-owned.
+                cursor = c.execute('SELECT updated_at,thread_id FROM p33_conversations WHERE thread_id=%s AND space_id=%s',
+                                   (before, scope['space_id'])).fetchone()
+                if not cursor:
+                    raise ModelError('rag_thread_unknown')
+                condition = ' AND (updated_at,thread_id)<(%s,%s)'
+                params += [cursor['updated_at'], cursor['thread_id']]
+            rows = c.execute('''SELECT thread_id,title,updated_at,revision FROM p33_conversations
+                WHERE space_id=%s AND deleted_at IS NULL''' + condition +
+                ' ORDER BY updated_at DESC,thread_id DESC LIMIT %s', (*params, limit + 1)).fetchall()
+        return {'items': rows[:limit], 'next_cursor': rows[limit-1]['thread_id'] if len(rows)>limit else None,
+                'space_id': scope['space_id']}
+
+    def prepare(self, query, thread_id=None, client_token=None):
+        scope = self.ready()
+        tid = thread_id or uuid4().hex
+        with self.lease(tid), connect(self.target) as c, c.transaction():
+            c.execute('SELECT pg_advisory_xact_lock(6806192027)')
+            if client_token:
+                previous = c.execute('''SELECT r.request_id,r.thread_id,r.query FROM p33_conversation_turns t
+                    JOIN p2_requests r USING(request_id) WHERE t.client_token=%s''', (client_token,)).fetchone()
+                if previous:
+                    self._thread(c, previous['thread_id'], scope)
+                    check_request(self.target, previous['request_id'])
+                    if previous['query'] != query or (thread_id and previous['thread_id'] != thread_id):
+                        raise ModelError('rag_step_conflict')
+                    return {'request_id': previous['request_id'], 'thread_id': previous['thread_id'], 'reused': True}
+            if thread_id:
+                self._thread(c, tid, scope)
+                blocked = c.execute('''SELECT 1 FROM p2_requests WHERE thread_id=%s
+                    AND status IN ('ready','running','uncertain') AND (deadline IS NULL OR deadline>%s) LIMIT 1''',
+                                    (tid, time.time())).fetchone()
+                if blocked:
+                    raise ModelError('conversation_previous_pending')
+            else:
+                if c.execute('SELECT count(*) AS n FROM p2_threads').fetchone()['n'] >= MAX_THREADS:
+                    raise ModelError('rag_state_limit')
+                now = time.time()
+                c.execute('INSERT INTO p2_threads(thread_id,created_at) VALUES(%s,%s)', (tid, now))
+                c.execute('INSERT INTO p33_conversations(thread_id,space_id,title,updated_at) VALUES(%s,%s,%s,%s)',
+                          (tid, scope['space_id'], title_for(query), now))
+            count = c.execute('SELECT count(*) AS n FROM p2_requests WHERE thread_id=%s', (tid,)).fetchone()['n']
+            if count >= MAX_REQUESTS_PER_THREAD:
+                raise ModelError('conversation_turn_limit')
+            rid = uuid4().hex
+            c.execute('INSERT INTO p2_requests(request_id,thread_id,query,input_json,created_at) VALUES(%s,%s,%s,%s,%s)',
+                      (rid, tid, query, json.dumps({'query': query}, ensure_ascii=False), time.time()))
+            bind_request(c, rid, stamp(self.target))
+            seq = c.execute('SELECT COALESCE(max(turn_no),0)+1 AS n FROM p33_conversation_turns WHERE thread_id=%s', (tid,)).fetchone()['n']
+            c.execute('INSERT INTO p33_conversation_turns(request_id,thread_id,turn_no,client_token) VALUES(%s,%s,%s,%s)',
+                      (rid, tid, seq, client_token))
+            c.execute('UPDATE p33_conversations SET updated_at=%s,revision=revision+1 WHERE thread_id=%s', (time.time(), tid))
+        return {'thread_id': tid, 'request_id': rid, 'reused': False}
+
+    def edit(self, tid, revision, title=None, delete=False):
+        scope = self.ready()
+        with self.lease(tid), Store(self.target).lock(tid), connect(self.target) as c, c.transaction():
+            row = self._thread(c, tid, scope)
+            if row['revision'] != revision:
+                raise ModelError('conversation_conflict')
+            c.execute('''UPDATE p33_conversations SET title=%s,deleted_at=%s,revision=revision+1
+                WHERE thread_id=%s''', (title if title is not None else row['title'], time.time() if delete else None, tid))
+        return {'updated': True}
+
+    def run(self, query, thread_id, request_id, explicit_retry=False):
+        scope = self.ready()
+        if not thread_id or not request_id:
+            raise ModelError('rag_request_unknown')
+        with self.lease(thread_id):
+            with connect(self.target) as c:
+                self._thread(c, thread_id, scope)
+                row = c.execute('SELECT request_id FROM p33_conversation_turns WHERE request_id=%s AND thread_id=%s',
+                                (request_id, thread_id)).fetchone()
+                if not row:
+                    raise ModelError('rag_request_unknown')
+            Store(self.target).get(request_id, thread_id)
+            from rag_agent import ask
+            return ask(query, self.target, thread_id=thread_id, request_id=request_id, explicit_retry=explicit_retry)
+
+    def project(self, row, running):
+        check_request(self.target, row['request_id'])
+        expired = row['deadline'] is not None and time.time() >= row['deadline']
+        status = row['status']
+        if status != 'done':
+            status = 'running' if running else ('expired' if expired else 'paused')
+        result = None; sources_valid = True
+        if row['result_json']:
+            result = deepcopy(json.loads(row['result_json']))
+            from rag_graph import validate_sources
+            try:
+                validate_sources(result.get('sources', []), self.target)
+                validate_sources(result.get('retrieval', {}).get('hits', []), self.target)
+            except ModelError:
+                sources_valid = False
+                # Revoked source text is not leaked via history or a stale drawer.
+                result = None
+            if result is not None:
+                from personal_graph import present_sources
+                present_sources(result, self.target)
+                result = {key: result[key] for key in ('kind','query','status','message','paragraphs','sources','unknowns','retrieval','error_code') if key in result}
+        return {'request_id': row['request_id'], 'thread_id': row['thread_id'], 'turn_no': row['turn_no'],
+                'query': row['query'], 'created_at': row['created_at'], 'status': status,
+                'can_retry': not running and not expired and row['status'] != 'done',
+                'explicit_retry': row['status'] in {'uncertain','running'}, 'sources_valid': sources_valid, 'result': result}
+
+    def turns(self, tid, before=None, limit=10):
+        scope = self.ready()
+        with connect(self.target) as c:
+            meta = self._thread(c, tid, scope)
+            rows = c.execute('''SELECT r.*,t.turn_no FROM p33_conversation_turns t JOIN p2_requests r USING(request_id)
+                WHERE t.thread_id=%s AND (%s::integer IS NULL OR t.turn_no<%s)
+                ORDER BY t.turn_no DESC LIMIT %s''', (tid, before, before, limit + 1)).fetchall()
+        running = self.executing(tid)
+        selected = rows[:limit]
+        return {'conversation': {key: meta[key] for key in ('thread_id','title','revision')},
+                'items': [self.project(row, running and row['status'] == 'running' and (row['deadline'] or 0)>time.time()) for row in reversed(selected)],
+                'next_cursor': selected[-1]['turn_no'] if len(rows)>limit else None,
+                'request_limit': MAX_REQUESTS_PER_THREAD}

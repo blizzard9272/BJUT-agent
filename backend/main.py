@@ -640,6 +640,8 @@ def create_app(db_path: Path = DEFAULT_DB_PATH, *, model_client=None, import_ser
     @application.post('/api/agent/ask', tags=['qa'])
     def agent_answer(request: AgentAskInput) -> dict:
         from rag_agent import ask as agent_ask
+        if handler := getattr(application.state, 'agent_run_request', None):
+            return handler(request)
         if bool(request.request_id)!=bool(request.thread_id):
             raise HTTPException(status_code=422,detail={'code':'rag_request_unknown','message':'请求与会话标识须同时提供。'})
         return agent_ask(request.query,db_path,[item.model_dump() for item in request.history],
@@ -647,6 +649,8 @@ def create_app(db_path: Path = DEFAULT_DB_PATH, *, model_client=None, import_ser
 
     @application.post('/api/agent/requests', tags=['qa'])
     def prepare_agent_request(request: AgentAskInput) -> dict:
+        if handler := getattr(application.state, 'agent_prepare_request', None):
+            return handler(request)
         from rag_state import Store,assert_ready
         from postgres_store import is_postgres
         from llm_client import ModelError

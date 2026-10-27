@@ -84,6 +84,26 @@ def bind_service(service):
     _service = service
 
 
+def present_sources(result, db_path):
+    """Apply the same source presentation to live answers and stored receipts."""
+    for collection in (result.get('sources', []), result.get('retrieval', {}).get('hits', [])):
+        for source in collection:
+            document_id = source.get('document_id')
+            if isinstance(document_id, int):
+                notice = portal_store.get_notice(db_path, document_id)
+                if notice and source.get('url') == notice.get('normalized_url'):
+                    source.update(origin='portal', portal_fingerprint=notice['content_fingerprint'],
+                                  portal_revision=notice['revision'], category=notice['category'],
+                                  department=notice.get('department'))
+                    for key in ('first_published_at','latest_published_at','list_published_at'):
+                        value = notice.get(key)
+                        source[key] = value.isoformat() if value else None
+                    for key in ('first_published_at_raw','latest_published_at_raw'):
+                        source[key] = notice.get(key)
+            source.pop('_section_read', None)
+    return result
+
+
 def install():
     import data_domains
     import rag_agent
@@ -362,21 +382,7 @@ def install():
                         'required_item_count': int(read_marker.get('required_item_count', 0)),
                         'covered_item_count': int(read_marker.get('covered_item_count', 0)),
                     }
-                for collection in collections:
-                    for source in collection:
-                        document_id = source.get('document_id')
-                        if isinstance(document_id, int):
-                            notice = portal_store.get_notice(db_path, document_id)
-                            if notice and source.get('url') == notice.get('normalized_url'):
-                                source.update(origin='portal', portal_fingerprint=notice['content_fingerprint'],
-                                              portal_revision=notice['revision'], category=notice['category'],
-                                              department=notice.get('department'),
-                                              first_published_at=notice.get('first_published_at').isoformat() if notice.get('first_published_at') else None,
-                                              latest_published_at=notice.get('latest_published_at').isoformat() if notice.get('latest_published_at') else None,
-                                              list_published_at=notice.get('list_published_at').isoformat() if notice.get('list_published_at') else None,
-                                              first_published_at_raw=notice.get('first_published_at_raw'),
-                                              latest_published_at_raw=notice.get('latest_published_at_raw'))
-                        source.pop('_section_read', None)
+                present_sources(result, db_path)
             return result
         finally:
             _last_portal_result.reset(token)

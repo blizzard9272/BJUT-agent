@@ -216,6 +216,10 @@ export async function readAgentAnswer(query, signal, history = [], retry = false
     latestAgentRequest = { ...ids, requires_explicit_retry: data.agent?.requires_explicit_retry === true }
     try { sessionStorage.setItem('bjut-agent-request', JSON.stringify(latestAgentRequest)) } catch { /* no persistent browser storage */ }
   }
+  return validateAgentAnswer(data, query)
+}
+
+export function validateAgentAnswer(data, query) {
   const external = source => source?.origin === 'external' && source.source_kind === 'web'
     && Number.isInteger(source.citation_id) && source.citation_id > 0 && Boolean(source.title && source.excerpt && source.locator)
     && documentUrl(source.url) && /^https:\/\/(?:[a-z0-9-]+\.)*bjut\.edu\.cn(?::443)?(?:[/?#]|$)/i.test(source.url)

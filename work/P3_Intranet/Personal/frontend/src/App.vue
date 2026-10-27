@@ -10,6 +10,7 @@ import ImportArticle from './components/ImportArticle.vue'
 import UploadDocument from './components/UploadDocument.vue'
 import FaqWorkspace from './components/FaqWorkspace.vue'
 import PortalWorkspace from './components/PortalWorkspace.vue'
+import ChatWorkspace from './components/ChatWorkspace.vue'
 import { readFaqs, readSearch, readAgentAnswer, resetAgentThread, sameSource, openPortalSource } from './api'
 import { copyableAnswerText } from './answerPresentation'
 
@@ -18,6 +19,10 @@ const runtimeNotice = ref('')
 const runtimeIdentity = ref('')
 const simulatedSpace = ref(false)
 const personalSpace = ref(false)
+const runtimeReady = ref(false)
+const personalSpaceId = ref('')
+const managedChat = ref(null)
+const chatSidebar = ref({ items: [], active: '', loading: true, error: '', hasMore: false })
 const localModelReady = ref(false)
 const locationHash = ref(window.location.hash)
 const materialsOpen = computed(() => /^#materials(?:\/(?:\d+|import|upload|faqs(?:\/(?:new|\d+))?))?(?:\?|$)/.test(locationHash.value))
@@ -55,7 +60,11 @@ function documentUpdated(documentId, broadcast = true) {
   if (broadcast) sourceChannel?.postMessage({ documentId })
   notify('资料已变更，关联标准问答待复核。')
 }
-function resumeChat() { window.location.hash = '' }
+function resumeChat() {
+  if (personalSpace.value && managedChat.value) managedChat.value.resume()
+  else window.location.hash = ''
+}
+function openConversation(id) { managedChat.value?.open(id) }
 function faqUpdated(faqId, broadcast = true) {
   if (answer.value?.id === faqId || (answerLoading.value && mode.value === 'faq' && pendingFaqId === faqId)) {
     cancelAnswer(); sourceOpen.value = false
@@ -322,6 +331,7 @@ async function runSearch(text, openAfter = false, index = 0) {
   }
 }
 function home() {
+  if (personalSpace.value && managedChat.value) { managedChat.value.newChat(); return }
   resetAgentThread()
   conversation.value = []
   resumeChat()
@@ -380,6 +390,7 @@ onMounted(async () => {
     runtimeIdentity.value = info?.instance_id || ''
     simulatedSpace.value = info?.data_space?.data_domain === 'internal_simulated'
     personalSpace.value = info?.data_space?.data_domain === 'internal_personal'
+    personalSpaceId.value = info?.data_space?.space_id || ''
     localModelReady.value = info?.local_model_only === true
     if (simulatedSpace.value) runtimeNotice.value = '模拟内网，未连接学校内网 · 默认禁止外发'
     if (localModelReady.value) runtimeNotice.value = '模拟通知 · 本机 Ollama 真实问答 · 禁止公网外发'
@@ -391,7 +402,7 @@ onMounted(async () => {
     if (info?.mode === 'm62-real-acceptance') runtimeNotice.value = info.provider_calls_allowed
       ? 'M6.2真实副本 · v1 · 预算限制'
       : 'M6.2真实副本 · v1 · 未授权'
-  }).catch(() => {})
+  }).catch(() => {}).finally(() => { runtimeReady.value = true })
   if ('BroadcastChannel' in window) {
     sourceChannel = new BroadcastChannel('bjut-document-changes')
     sourceChannel.onmessage = event => {
@@ -429,8 +440,11 @@ onBeforeUnmount(() => {
 
 <template>
   <a class="skip-link" href="#main-content" @click.prevent="skipToMain">跳到主要内容</a>
-  <AppNavigation v-model:menu-open="menuOpen" :materials-open="materialsOpen" :portal-open="portalOpen" :runtime-notice="runtimeNotice" :runtime-identity="runtimeIdentity" @home="home" @chat="resumeChat" @materials="openMaterials" @portal="openPortal" />
-  <main v-show="!workspaceOpen" :id="workspaceOpen ? undefined : 'main-content'" class="app-main" :inert="menuOpen || workspaceOpen" tabindex="-1">
+  <AppNavigation v-model:menu-open="menuOpen" :materials-open="materialsOpen" :portal-open="portalOpen" :runtime-notice="runtimeNotice" :runtime-identity="runtimeIdentity" :managed="personalSpace" :conversations="chatSidebar" @home="home" @chat="resumeChat" @materials="openMaterials" @portal="openPortal" @conversation="openConversation" @conversation-updated="managedChat?.conversationUpdated($event)" @reload-conversations="managedChat?.loadList()" @more-conversations="managedChat?.loadList(true)" />
+  <main v-if="personalSpace && personalSpaceId" v-show="!workspaceOpen" :id="workspaceOpen ? undefined : 'main-content'" class="app-main" :inert="menuOpen || workspaceOpen" tabindex="-1">
+    <ChatWorkspace ref="managedChat" :mobile="mobile" :space-id="personalSpaceId" :visible="!workspaceOpen" @sidebar="chatSidebar = $event" @notify="notify" />
+  </main>
+  <main v-if="runtimeReady && !personalSpace" v-show="!workspaceOpen" :id="workspaceOpen ? undefined : 'main-content'" class="app-main" :inert="menuOpen || workspaceOpen" tabindex="-1">
     <section v-if="!submitted" class="home-main">
       <div class="welcome-halo" aria-hidden="true" />
       <div class="home-stack">

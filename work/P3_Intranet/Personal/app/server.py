@@ -40,6 +40,7 @@ from p33_api import make_router
 service = PersonalService(HOME, target)
 bind_service(service)
 runtime_info = {'release': 'P3.3', 'local_model_only': True,
+                'conversation_management': {'version': 1, 'history': 'postgresql', 'context': 'recent_two_turns'},
                 'external_allowed': False, 'embedding_provider_calls': False,
                 'portal_tools': True, 'portal_private_state': 'local_only',
                 'retrieval_pipeline': {'version': 'p33-grounded-hybrid-v4',
@@ -51,6 +52,8 @@ runtime_info = {'release': 'P3.3', 'local_model_only': True,
                     'generation_schema': 'bounded-citations-v1'}}
 app = create_app(target, frontend_dist=Path(runtime['frontend_dist']), runtime_info=runtime_info)
 app.include_router(make_router(service, target))
+from conversation_api import install as install_conversations
+install_conversations(app, target)
 app.state.p33 = service
 
 

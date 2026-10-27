@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import MarkdownContent from './MarkdownContent.vue'
 import { buildAnswerPresentation } from '../answerPresentation'
-const props = defineProps({ question: String, answer: Object, retrieval: Object, generated: Object, mode: String, loading: Boolean, error: String, checking: Boolean })
+const props = defineProps({ question: String, answer: Object, retrieval: Object, generated: Object, mode: String, loading: Boolean, error: String, checking: Boolean, retryable: { type: Boolean, default: true } })
 const presentation = computed(() => buildAnswerPresentation(props.generated))
 defineEmits(['source', 'focus', 'copy', 'retry'])
 </script>
@@ -15,7 +15,7 @@ defineEmits(['source', 'focus', 'copy', 'retry'])
         <img class="user-avatar" src="/assets/svg/user-avatar.svg" alt="用户默认头像" width="34" height="34">
       </div>
       <div class="assistant-message"><img class="assistant-avatar" src="/assets/svg/bjut-seal.svg" alt="北工大信息助手"><div class="answer-content">
-        <template v-if="error"><p role="alert">{{ error }}</p><button v-if="mode !== 'faq'" type="button" class="btn" @click="$emit('retry')">{{ mode === 'qa' ? '重试回答' : '重试检索' }}</button></template>
+        <template v-if="error"><p role="alert">{{ error }}</p><button v-if="mode !== 'faq' && retryable" type="button" class="btn" @click="$emit('retry')">{{ mode === 'qa' ? '重试回答' : '重试检索' }}</button></template>
         <div v-else-if="loading" class="answer-loading" role="status">
           <span>{{ mode === 'qa' ? '正在整理相关资料' : '正在查找相关资料' }}</span>
           <span class="loading-dots" aria-hidden="true"><i></i><i></i><i></i></span>
@@ -47,7 +47,7 @@ defineEmits(['source', 'focus', 'copy', 'retry'])
             <p class="answer-unknowns-title">本轮资料范围与待确认事项：</p>
             <ul><li v-for="(unknown, index) in generated.unknowns" :key="index">{{ unknown }}</li></ul>
           </section>
-          <div class="answer-actions"><button v-if="generated.status === 'ok'" type="button" @click="$emit('copy')">复制答案</button><button v-if="generated.status === 'error' && !['internal_model_unconfigured', 'space_egress_denied', 'm62_authorization_required', 'm62_budget_exhausted'].includes(generated.error_code)" type="button" @click="$emit('retry')">重试回答</button></div>
+          <div class="answer-actions"><button v-if="generated.status === 'ok'" type="button" @click="$emit('copy')">复制答案</button><button v-if="retryable && generated.status === 'error' && !['internal_model_unconfigured', 'space_egress_denied', 'm62_authorization_required', 'm62_budget_exhausted'].includes(generated.error_code)" type="button" @click="$emit('retry')">重试回答</button></div>
         </template>
         <template v-else-if="retrieval">
           <h2>检索依据</h2><p class="retrieval-message" role="status">{{ retrieval.message }}</p>

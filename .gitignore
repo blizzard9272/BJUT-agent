@@ -65,6 +65,7 @@
 !/work/P3_Intranet/Personal/tests/*.py
 /work/P3_Intranet/Personal/tools/*
 !/work/P3_Intranet/Personal/tools/P33.ps1
+!/work/P3_Intranet/Personal/tools/upgrade_conversations.py
 /work/P3_Intranet/Personal/portal/*
 !/work/P3_Intranet/Personal/portal/*.mjs
 !/work/P3_Intranet/Personal/portal/package.json

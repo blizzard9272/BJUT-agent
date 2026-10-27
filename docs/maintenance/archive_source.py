@@ -95,7 +95,7 @@ def allowed_source(relative):
         if folder == 'portal':
             return len(parts) == 5 and (name.endswith('.mjs') or name in {'package.json', 'package-lock.json'})
         if folder == 'tools':
-            return len(parts) == 5 and name == 'P33.ps1'
+            return len(parts) == 5 and name in {'P33.ps1', 'upgrade_conversations.py'}
         if folder == 'frontend':
             return frontend_source(parts[4:])
     return False
