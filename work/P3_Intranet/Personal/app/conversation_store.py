@@ -15,7 +15,7 @@ from data_domains import policy, stamp, bind_request, check_request
 from llm_client import ModelError
 from rag_state import connect, Store, STATE_VERSION, MAX_THREADS, MAX_REQUESTS_PER_THREAD
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 def personal_scope(target):
@@ -38,8 +38,13 @@ def upgrade(target):
             singleton INTEGER PRIMARY KEY CHECK(singleton=1), version INTEGER NOT NULL)''')
         row = c.execute('SELECT version FROM p33_conversation_schema WHERE singleton=1').fetchone()
         if row:
-            if row['version'] != SCHEMA_VERSION:
+            if row['version'] == SCHEMA_VERSION:
+                return
+            if row['version'] != 1:
                 raise ModelError('conversation_schema_mismatch')
+            from conversation_memory import install_tables
+            install_tables(c)
+            c.execute('UPDATE p33_conversation_schema SET version=%s WHERE singleton=1', (SCHEMA_VERSION,))
             return
         c.execute('''CREATE TABLE p33_conversations (
             thread_id TEXT PRIMARY KEY REFERENCES p2_threads(thread_id), space_id TEXT NOT NULL,
@@ -63,6 +68,8 @@ def upgrade(target):
                       (tid, scope['space_id'], title_for(row['query']), row['created_at']))
             c.execute('INSERT INTO p33_conversation_turns(request_id,thread_id,turn_no) VALUES(%s,%s,%s)',
                       (row['request_id'], tid, counts[tid]))
+        from conversation_memory import install_tables
+        install_tables(c)
         c.execute('INSERT INTO p33_conversation_schema VALUES(1,%s)', (SCHEMA_VERSION,))
 
 
@@ -164,6 +171,8 @@ class Conversations:
             seq = c.execute('SELECT COALESCE(max(turn_no),0)+1 AS n FROM p33_conversation_turns WHERE thread_id=%s', (tid,)).fetchone()['n']
             c.execute('INSERT INTO p33_conversation_turns(request_id,thread_id,turn_no,client_token) VALUES(%s,%s,%s,%s)',
                       (rid, tid, seq, client_token))
+            from conversation_memory import freeze
+            freeze(c, self.target, tid, rid, seq)
             c.execute('UPDATE p33_conversations SET updated_at=%s,revision=revision+1 WHERE thread_id=%s', (time.time(), tid))
         return {'thread_id': tid, 'request_id': rid, 'reused': False}
 
@@ -190,7 +199,14 @@ class Conversations:
                     raise ModelError('rag_request_unknown')
             Store(self.target).get(request_id, thread_id)
             from rag_agent import ask
-            return ask(query, self.target, thread_id=thread_id, request_id=request_id, explicit_retry=explicit_retry)
+            from conversation_memory import current_turn, load, finish
+            token = current_turn.set(load(self.target, request_id, thread_id))
+            try:
+                result = ask(query, self.target, thread_id=thread_id, request_id=request_id, explicit_retry=explicit_retry)
+                finish(self.target, request_id, thread_id, result)
+                return result
+            finally:
+                current_turn.reset(token)
 
     def project(self, row, running):
         check_request(self.target, row['request_id'])

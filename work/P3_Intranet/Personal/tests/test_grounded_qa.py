@@ -48,12 +48,11 @@ def test_unknown_topic_is_not_replaced_by_generic_student_matches():
     assert ranked==[]
 
 
-def test_short_overview_loads_all_but_detail_reads_action_section():
+def test_short_source_loads_all_even_when_the_question_is_precise():
     body='合成通知\n\n一、作品\n准备实验操作视频与PPT。\n\n二、报名\n仅限一年级；先加课堂，再通过小程序报名。\n\n三、奖项\n一等奖15%、二等奖20%。'
     assert qa.select_sections(body,'介绍合成通知的相关信息')==[(body,'whole_document',True)]
     detail=qa.select_sections(body,'合成通知怎么报名')
-    assert len(detail)==1 and '先加课堂，再通过小程序报名' in detail[0][0]
-    assert '一等奖' not in detail[0][0]
+    assert detail==[(body,'whole_document',True)]
 
 
 def test_precise_registration_window_is_not_replaced_by_title_or_publication_date():
@@ -63,7 +62,7 @@ def test_precise_registration_window_is_not_replaced_by_title_or_publication_dat
     selected=qa.select_sections(body,'机器人竞赛什么时候报名？')
     text='\n'.join(s[0] for s in selected)
     assert '2026.11.2-2026.11.13' in text and '先加入课堂' in text
-    assert '首次发布时间' not in text
+    assert selected==[(body,'whole_document',True)]
 
 
 def test_long_read_preserves_whole_section_and_does_not_claim_parent_complete():
@@ -210,3 +209,35 @@ def test_expanded_body_still_rejects_changed_or_unpermitted_source(monkeypatch,c
 def test_basic_topic_without_overview_magic_words_is_still_an_overview():
     assert qa.intent('本科生科技竞赛有什么安排？')=='overview'
     assert qa.intent('工大杯物理实验竞赛什么时候报名？')=='detail'
+
+
+def test_each_named_document_is_reviewed_against_its_own_shared_question():
+    query = '请分别介绍《合成机器人竞赛》和《合成设计竞赛》的研究生报名条件和2027年截止时间'
+    for title, other in [('合成机器人竞赛','合成设计竞赛'), ('合成设计竞赛','合成机器人竞赛')]:
+        question = qa.question_for_document(query, title)
+        assert title in question and other not in question
+        assert all(word in question for word in ('研究生','报名条件','2027年','截止时间'))
+    query = '《合成竞赛》的报名条件是什么？'
+    assert qa.question_for_document(query, '合成竞赛') == query
+
+
+def test_focused_old_dates_cannot_answer_a_new_year_or_fall_back_to_other_documents(monkeypatch):
+    import retrieval, local_model
+    doc = {'id':1,'title':'合成竞赛','body':'报名时间为2026年10月28日至2026年11月8日。'}
+    monkeypatch.setattr(retrieval, 'load_snapshot', lambda _:({}, {1:doc}, [{'id':1,'document_id':1}], {}))
+    monkeypatch.setattr(local_model, 'evidence_allowed', lambda *args:True)
+    monkeypatch.setattr(qa, 'rank_documents', lambda *args,**kwargs:pytest.fail('A focused question must not fall back to another subject'))
+    result = qa.search_and_read('2027年《合成竞赛》怎么报名？', None,
+                                rewritten_query='2026年合成竞赛',use_vectors=True,document_ids=[1])
+    assert result['local'] == {} and result['expanded_reads'] == {}
+    assert result['retrieval_pipeline'][0]['outside_year_scope'] == [1]
+
+
+def test_focused_unpermitted_document_is_rejected_before_reading(monkeypatch):
+    import retrieval, local_model
+    from llm_client import ModelError
+    monkeypatch.setattr(retrieval,'load_snapshot',lambda _:({}, {1:{'id':1}}, [], {}))
+    monkeypatch.setattr(local_model,'evidence_allowed',lambda *args:False)
+    with pytest.raises(ModelError) as error:
+        qa.search_and_read('怎么报名？',None,use_vectors=True,document_ids=[1])
+    assert error.value.code == 'sources_changed'

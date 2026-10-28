@@ -152,15 +152,39 @@ def call(target,messages,choice,json_mode,schemas):
                         'required':['text','citations'],'additionalProperties':False}},
                     'unknowns':{'type':'array','maxItems':2,'items':{'type':'string','maxLength':150}}},
                     'required':['paragraphs','unknowns'],'additionalProperties':False}
+                if grounded_step:
+                    try: task=json.loads(rows[-1]['content']).get('task',{})
+                    except (ValueError,TypeError):task={}
+                    if task.get('objective') in {'recommend','list'} and not task.get('complete_requested'):
+                        body['format']['properties']['paragraphs']['maxItems']=1
                 if grounded_step and step['key'].startswith(('format:review:', 'format:repair:')):
                     body['format']['properties']['assessment'] = {
                         'type':'object', 'properties':{
                             'relevant':{'type':'boolean'}, 'evidence_sufficient':{'type':'boolean'},
                             'supported':{'type':'boolean'}, 'essential_coverage':{'type':'boolean'},
+                            'scope':{'type':'string','enum':['complete','partial','none']},
                             'issues':{'type':'array','maxItems':5,'items':{'type':'string','maxLength':120}}},
-                        'required':['relevant','evidence_sufficient','supported','essential_coverage','issues'],
+                        'required':['relevant','evidence_sufficient','supported','essential_coverage','issues','scope'],
                         'additionalProperties':False}
                     body['format']['required'].append('assessment')
+        if personal and step['key'] == 'plan:context':
+            # Discussion interpretation has a different wire contract from answers.
+            # Constrain identifiers to the server-provided current context only.
+            try:
+                context = json.loads(rows[-1]['content'])['discussion_state']['state']
+                keys = [item['key'] for item in context['items'] if item.get('available', True)]
+            except (ValueError, TypeError, KeyError):
+                raise ModelError('local_model_context_invalid') from None
+            body['format'] = {'type':'object','properties':{
+                'relation':{'type':'string','enum':['new','followup','clarify']},
+                'focus_keys':{'type':'array','maxItems':min(8,len(keys)),
+                              'items':{'type':'string', **({'enum':keys} if keys else {})}},
+                'query':{'type':'string','maxLength':900},
+                'clarification':{'type':'string','maxLength':240},
+                'intent':{'type':'string','enum':['current','broaden','new_topic','clarify']},
+                'topic':{'type':'string','maxLength':120},
+                'missing':{'type':'array','maxItems':2,'items':{'type':'string','enum':['subject','comparison_target']}}},
+                'required':['relation','focus_keys','query','clarification','intent','topic','missing'], 'additionalProperties':False}
         payload=json.dumps(body,ensure_ascii=False,separators=(',',':')).encode()
         # Conservative Chinese/ASCII character bound as well as hard runtime context.
         if len(payload)>38000 or sum(len(m['content']) for m in rows)>10500:raise ModelError('rag_context_limit')

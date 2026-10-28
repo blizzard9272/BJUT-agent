@@ -11,6 +11,7 @@ from datetime import date
 
 from rank_bm25 import BM25Plus
 import query_analysis
+import answer_task
 
 MAX_DOCUMENTS = 4
 MAX_CANDIDATES = 12
@@ -27,6 +28,9 @@ def terms(query):
 
 
 def intent(query):
+    task=answer_task.plan(query)
+    if task['objective'] in {'recommend','list'}:return 'overview'
+    if task['objective']=='detail' and not task['complete_requested']:return 'detail'
     if OVERVIEW.search(query) or re.search(r'(?:哪些|什么|啥|哪几项|哪几种).{0,12}(?:比赛|竞赛|赛事|大赛|会议|讲座|活动)|完整|全部|所有|逐项|列出|列举', query):
         return 'overview'
     detail=re.search(r'报名|奖项|资格|答辩|作品|截止|何时|什么时候|几[点人]|是否|能否|可否|联系|费用|地址|地点|时间|条件|多少|能.*参加',query)
@@ -73,7 +77,8 @@ def rank_documents(query, documents, rows, *, conditions=None, dense=None):
     by_doc = {}
     for row in rows:
         by_doc.setdefault(row['document_id'], []).append(row)
-    ranked = []; relevance={}
+    ranked = []; relevance={}; rejected=[]
+    task=answer_task.plan(query)
     # Event heads are necessary subject evidence. A time-only article can
     # never stand in for the requested competition, meeting or activity.
     core=q & {'竞赛','会议','讲座','活动'}
@@ -88,6 +93,10 @@ def rank_documents(query, documents, rows, *, conditions=None, dense=None):
         if ((coverage < .60 and not semantic_supported) or not core.issubset(set(ts))
                 or not title_match or not by_doc.get(doc['id'])):
             continue
+        support=answer_task.source_support(task,doc['title'],doc.get('body',''))
+        if not support['accepted']:
+            rejected.append({'document_id':doc['id'],'reason':support['reason']})
+            continue
         audience=query_analysis.audience_support(frame,doc['title']+'\n'+doc.get('body',''))
         dates=query_analysis.date_evidence(doc.get('body',''),doc['title'],as_of=date.fromisoformat(frame['as_of']),published_at=doc.get('published_at'))
         current_list=bool(frame['relative_time'] and intent(query)=='overview' and not quoted
@@ -95,8 +104,13 @@ def rank_documents(query, documents, rows, *, conditions=None, dense=None):
         if intent(query)=='overview' and not quoted and audience<0:continue
         if current_list and dates['availability']=='registration_ended':continue
         if current_list and frame['registration_phase']=='open_only' and dates['availability'] in {'registration_upcoming','registration_ended'}:continue
+        if (task['actionable'] and (not frame['explicit_years'] or frame['relative_time'])
+                and dates['availability']=='registration_ended'):
+            rejected.append({'document_id':doc['id'],'reason':'application_ended'})
+            continue
         primary=title_coverage>=PRIMARY_TITLE_COVERAGE and (not core or core.issubset(title_terms))
-        relevance[doc['id']]={'primary':primary,'audience_support':audience,'availability':dates['availability']}
+        relevance[doc['id']]={'primary':primary,'audience_support':audience,'availability':dates['availability'],
+                             'purpose':support['purpose']}
         if dense is not None:
             relevance[doc['id']].update(dense_score=round(semantic.get('score',0),6),
                                        semantic_candidate=semantic_supported)
@@ -113,7 +127,8 @@ def rank_documents(query, documents, rows, *, conditions=None, dense=None):
         ranked=[(a,b,fused[d['id']],d,base) for a,b,score,d,base in ranked]
     time_order={'registration_open':4,'registration_upcoming':3,'deadline_not_passed_start_unconfirmed':2,'unknown':1,'registration_ended':0}
     ranked.sort(key=lambda r: (relevance[r[3]['id']]['primary'],relevance[r[3]['id']]['audience_support'],
-        time_order[relevance[r[3]['id']]['availability']] if frame['relative_time'] else 0,r[2],r[1]),reverse=True)
+        relevance[r[3]['id']]['purpose']=='application' if task['actionable'] else False,
+        time_order[relevance[r[3]['id']]['availability']] if frame['relative_time'] or task['actionable'] else 0,r[2],r[1]),reverse=True)
     candidates = ranked[:MAX_CANDIDATES]
     # When primary documents exist, incidental reports mentioning the same event
     # are secondary evidence, not separate events or negative qualification proof.
@@ -137,6 +152,7 @@ def rank_documents(query, documents, rows, *, conditions=None, dense=None):
                         'coverage':round(r[1],3), **relevance[r[3]['id']]} for r in candidates],
         'selected':[r[3]['id'] for r in selected],
         'bounded': len(pool)>len(selected) or len(ranked)>MAX_CANDIDATES,
+        'task':task,'rejected_candidates':rejected[:MAX_CANDIDATES],
         'collection_complete': False}
     return selected, metadata
 
@@ -147,7 +163,7 @@ def select_sections(body, query):
     Never turn a truncated paragraph into an assertion about the whole source.
     """
     overview = intent(query) == 'overview'
-    if overview and len(body) <= MAX_SECTION_CHARS:
+    if len(body) <= MAX_SECTION_CHARS:
         return [(body, 'whole_document', True)]
     starts = [0] + [m.start() for m in re.finditer(
         r'(?m)^[ \t]*(?:第[^\n]{1,14}[章节]|[一二三四五六七八九十]+[、．.])[^\n]*', body) if m.start()]
@@ -186,32 +202,64 @@ def select_sections(body, query):
         if len(text)>MAX_SECTION_CHARS: continue
         if size+len(text)>MAX_SECTION_CHARS: continue
         chosen.append((index,text)); size+=len(text)
-        if not overview and len(chosen)>=2: break
+        # Read all related dependencies that fit, rather than arbitrarily
+        # stopping after two sections (e.g. dropping a separate date section).
     return [(text, 'complete_related_sections', False) for _,text in sorted(chosen)]
 
 
-def search_and_read(query, target, rewritten_query=None, *, use_vectors=False):
+def search_and_read(query, target, rewritten_query=None, *, use_vectors=False, document_ids=None,
+                    exclude_items=None, search_topic=''):
     from retrieval import load_snapshot, make_hit
     from local_model import evidence_allowed
     import section_read
     _, documents, rows, _ = load_snapshot(target)
     allowed = {k:v for k,v in documents.items() if evidence_allowed(target,v)}
     dense=None;vector_meta={}
-    if use_vectors:
+    focused = document_ids is not None and bool(document_ids)
+    excluded = set()
+    if exclude_items and not focused:
+        from conversation_intent import excluded_document_ids
+        excluded = excluded_document_ids(allowed, exclude_items, search_topic)
+        allowed = {did:doc for did,doc in allowed.items() if did not in excluded}
+        rows = [row for row in rows if row['document_id'] not in excluded]
+    if focused:
+        from llm_client import ModelError
+        if len(document_ids) > MAX_DOCUMENTS or any(i not in allowed for i in document_ids):
+            raise ModelError('sources_changed')
+        selected = []
+        outside_year_scope = []
+        requested_years = set(query_analysis.analyze_query(re.sub(r'《[^》]*》', '', query))['explicit_years'])
+        for did in document_ids:
+            row = next((r for r in rows if r['document_id'] == did), None)
+            if row is None: raise ModelError('sources_changed')
+            dates = query_analysis.date_evidence(allowed[did].get('body', ''), allowed[did]['title'])
+            dated_years = {value[:4] for fact in dates['facts'] for value in (fact.get('start'),fact.get('end')) if value}
+            if (requested_years and dated_years and not requested_years.intersection(dated_years)
+                    and not requested_years.intersection(re.findall(r'20\d{2}', allowed[did].get('body','')))):
+                outside_year_scope.append(did)
+                continue
+            selected.append((1.0, 1.0, 1.0, allowed[did], row))
+        metadata = {'mode':'conversation_focus_document', 'intent':intent(query),
+                    'selected':[r[3]['id'] for r in selected], 'candidates':[], 'bounded':False,
+                    'outside_year_scope':outside_year_scope,
+                    'collection_complete':False}
+    elif use_vectors:
         from hybrid_search import dense_candidates
         dense,vector_meta=dense_candidates(query,target,allowed,[r for r in rows if r['document_id'] in allowed])
-    selected, metadata = rank_documents(query, allowed, rows,dense=dense)
+    if not focused:
+        selected, metadata = rank_documents(query, allowed, rows,dense=dense)
     # One fallback may reuse the native plan, without discarding topic anchors.
-    if (not selected and rewritten_query and rewritten_query.strip()!=query.strip()
+    if (not focused and not selected and rewritten_query and rewritten_query.strip()!=query.strip()
             and query_analysis.safe_rewrite(query,rewritten_query)):
         fallback,detail=rank_documents(rewritten_query,allowed,rows,conditions=query_analysis.analyze_query(query),dense=dense)
         if fallback:
             selected=fallback;metadata=detail
             metadata['fallback_query']=rewritten_query
             metadata['query_conditions']=query_analysis.analyze_query(query)
-    if use_vectors:
+    if use_vectors and not focused:
         metadata.update(vector_meta,mode='hybrid_document',fusion='rrf_document_k60',
                         dense_min_score=DENSE_MIN_SCORE,reranker=None,embedding_status='ready')
+    metadata['excluded_document_ids'] = sorted(excluded)
     local, reads, total = {}, {}, 0
     for _, _, score, document, row in selected:
         base = make_hit(row, document, score, target)
@@ -240,8 +288,8 @@ def search_and_read(query, target, rewritten_query=None, *, use_vectors=False):
     return {'local':local, 'expanded_reads':reads, 'retrieval_pipeline':[metadata],
         'query_conditions':query_analysis.analyze_query(query),
         'searched_local_queries':[query], 'output':{'status':'ok' if reads else 'no_results',
-        'retrieval_mode':'hybrid' if use_vectors else 'bm25',
-        'embedding_status':'ready' if use_vectors else 'not_used','pipeline':[metadata],
+        'retrieval_mode':'conversation_focus' if focused else 'hybrid' if use_vectors else 'bm25',
+        'embedding_status':'not_used' if focused else 'ready' if use_vectors else 'not_used','pipeline':[metadata],
         'complete_read':{'documents':len(metadata['read_documents']), 'segments':len(reads), 'characters':total,
                          'collection_complete':False}}}
 
@@ -423,6 +471,38 @@ def temporal_warnings(frame, dates, answer):
     return []
 
 
+def question_for_document(query, title):
+    """Give each branch its share of a jointly named question.
+
+    Reviewing one document against a demand for two documents falsely marks
+    that document insufficient. The original full query remains in graph state.
+    """
+    group = r'《[^》]+》(?:\s*(?:和|与|、|以及|及)\s*《[^》]+》)+'
+    value, count = re.subn(group, lambda _: '《'+title+'》', query)
+    return value.replace('分别', '') if count else query
+
+
+def remove_unverified_gaps(group, answer):
+    """Drop unsupported absence claims, retaining separate grounded facts.
+
+    This never turns an unverified field into a negative fact. Semantic review
+    and factual checks still apply to every remaining generated paragraph.
+    """
+    import copy
+    answer=copy.deepcopy(answer)
+    raw='\n'.join(r['excerpt'] for r in group)
+    removed=0
+    for paragraph in answer.get('paragraphs',[]):
+        keep=[]
+        for clause in re.split(r'(?<=[，,。；;\n])',paragraph.get('text','')):
+            if _EPISTEMIC_GAP.search(clause) and not _EPISTEMIC_GAP.search(raw):
+                removed+=1
+            else:keep.append(clause)
+        paragraph['text']=re.sub(r'[，,]($|\n)',r'。\1',''.join(keep)).strip()
+    answer['paragraphs']=[p for p in answer.get('paragraphs',[]) if p['text']]
+    return answer,removed
+
+
 def generate(workflow, state, format_prompt):
     """Generate from original text, then review against that same original text.
 
@@ -436,51 +516,90 @@ def generate(workflow, state, format_prompt):
     for row in state.get('evidence',[]): groups.setdefault(row['document_id'],[]).append(row)
     paragraphs, unknowns, checks = [], [], []
     frame=state.get('query_conditions') or query_analysis.analyze_query(state['query'])
+    task=answer_task.plan(state['query'])
+    comprehensive=intent(state['query'])=='overview' and task['objective'] not in {'recommend','list'}
+    temporal_frame=dict(frame,relative_time=frame['relative_time'] or ['actionable_recommendation']) if task['actionable'] and not frame['explicit_years'] else frame
     for index,(document_id, group) in enumerate(groups.items()):
         if sum(len(r['excerpt']) for r in group)>MAX_SECTION_CHARS:
             raise ModelError('local_read_budget_exceeded')
+        missing_item=answer_task.missing_specific_material(task,group)
+        if missing_item:
+            unknowns.append('本轮资料尚未核实是否需要“'+missing_item+'”；不能把未列出理解为不需要。')
+            checks.append({'document_id':document_id,'method':'requested_material_evidence_gate',
+                'assessment':{'relevant':True,'evidence_sufficient':False,'supported':False,
+                    'essential_coverage':False,'scope':'none','issues':['缺少所问材料的直接依据']},
+                'answer_scope':'none','fact_guard':{'unresolved':1,'repaired':False},
+                'accepted_paragraphs':0})
+            continue
         dates=query_analysis.date_evidence('\n\n'.join(r['excerpt'] for r in group),group[0]['title'],as_of=date.fromisoformat(frame['as_of']),published_at=group[0].get('published_at'))
         def warnings(value):
-            return (fact_warnings(group,value,intent(state['query'])=='overview')+temporal_warnings(frame,dates,value)
-                    +query_analysis.phase_range_warnings(dates,value.get('paragraphs',[])))
-        payload = {'question':state['query'],'intent':intent(state['query']), 'evidence':group,
+            return (fact_warnings(group,value,comprehensive)+temporal_warnings(temporal_frame,dates,value)
+                    +query_analysis.phase_range_warnings(dates,value.get('paragraphs',[]))
+                    +query_analysis.date_certainty_warnings(group,value.get('paragraphs',[]))
+                    +query_analysis.answer_integrity_warnings(group,value.get('paragraphs',[])))
+        payload = {'question':question_for_document(state['query'], group[0]['title']),
+                   'intent':intent(state['query']), 'evidence':group,'task':task,
                    'query_conditions':frame,'date_evidence':dates,
                    'participant_ranges':[fact for row in group for fact in query_analysis.participant_ranges(row['excerpt'])],
                    'scope':{'collection_complete':False,'document_complete':all(r.get('parent_complete') for r in group)}}
-        time_rule=('用户问当前/近期时，按query_conditions.as_of核对原文日期和资格。区分正在报名、即将报名、已截止和仅给出截止日期，不能把未来报名说成现已开放。用户明确只问正在报名时，不能把即将报名当作符合项；否则即将报名可作为可准备/可关注事项介绍。能够介绍已知资格、日程和步骤时，不必因开放状态有待确认而丢弃这些信息。日期提取只作辅助，原文仍是依据；发布时间不能代替报名或活动日期，原文明确即日起才可将发布日作为起点。' if frame['relative_time'] else '')
+        if task['objective'] in {'recommend','list'}:
+            payload['candidate_scope']='本份资料只负责一个候选事项。用户说其他是相对之前已讨论的事项，不是要求这份原文另外列举其他事项；无需因没有其他候选的资料而拒答或添加缺项。'
+        time_rule=('按query_conditions.as_of核对原文日期和资格。区分正在报名、即将报名、已截止和仅给出截止日期，不能把未来报名说成现已开放。用户明确只问正在报名时，不能把即将报名当作符合项；否则即将报名可作为可准备/可关注事项介绍。能够介绍已知资格、日程和步骤时，不必因开放状态有待确认而丢弃这些信息。日期提取只作辅助，原文仍是依据；发布时间不能代替报名或活动日期，原文明确即日起才可将发布日作为起点。' if frame['relative_time'] or task['actionable'] else '')
         request=[{'role':'system','content':format_prompt+time_rule+'本次仅根据这一份原文回答，不引入其他资料的缺失判断。不要在text中写资料未说明、未提及其他事项等缺失结论；需要的具体缺项仅放unknowns。不自行给发布单位添加主办、协办等原文没有的职责。'},
                  {'role':'user','content':json.dumps(payload, ensure_ascii=False,separators=(',',':'))}]
         draft = workflow.model(state,'format:document:'+str(index),request,'none',json_mode=True,tools_enabled=False)
         state['format_calls']+=1
         payload['draft'],pruned=prune_invented_roles(group,_parse_json(draft.content))
         request[0]['content']=format_prompt+REVIEW+time_rule
-        request[0]['content']+='另输出assessment，评估本次修订后答案：relevant表示原文是否直接介绍所问事项（顺带提及不算）；evidence_sufficient表示本轮原文是否足以答本题；supported表示修订答案所有断言有原文支持；essential_coverage表示与本题相关的重要事项均已概括；issues列尚未解决的问题。无关原文请返回空paragraphs，不能编写相关性解释作为回答。'
+        request[0]['content']+='另输出assessment：relevant表示原文是否直接回答所问事项（顺带提及不算）；supported表示输出每一事实均有原文支持；essential_coverage表示与当前task相关的已有重要事实已概括，不要求补充原文没有的内容。scope为complete（本题已充分回答）、partial（已有可独立使用的答案，只缺部分所问字段）、none（没有可回答的事实）；evidence_sufficient表示能否充分回答全部所问字段。partial时必须保留有依据的paragraphs，并将具体未确认字段放unknowns，不能因一个未知字段丢弃其余已知事实。issues列未解决的问题。recommend/list不要按完整概览要求重复全部日程。无关原文返回空paragraphs，不编写相关性解释作为回答。'
+        request[0]['content']+='检查输出结尾是否完整，尤其是不超过/至少/须提交之后的条件。保留本次实际写出的日期的拟定或暂定口径，不把计划说成最终确定。'
         request[1]['content']=json.dumps(payload,ensure_ascii=False,separators=(',',':'))
         reviewed=workflow.model(state,'format:review:'+str(index),request,'none',json_mode=True,tools_enabled=False)
         state['format_calls']+=1
         value,removed=prune_invented_roles(group,_parse_json(reviewed.content));pruned+=removed
-        value,framing_adjustments=clarify_temporal_framing(frame,dates,value)
+        value,removed=remove_unverified_gaps(group,value);pruned+=removed
+        value,framing_adjustments=clarify_temporal_framing(temporal_frame,dates,value)
         missing=warnings(value)
         repaired=False
         source_completions=0
-        if missing and value.get('paragraphs'):
+        needs_summary=(task['objective'] in {'recommend','list'} and not task['complete_requested']
+                       and sum(len(p.get('text','')) for p in value.get('paragraphs',[]))>350)
+        if (missing or needs_summary) and value.get('paragraphs'):
             payload['draft']=value
-            payload['unresolved_facts']=missing
+            payload['unresolved_facts']=missing+(['摘要过长，请主动概括为150至250字，只保留候选名称、适用对象、关键时间与行动理由；用完整句子，不切断数量条件。'] if needs_summary else [])
             request[0]['content']+='检测到草稿中有待修正事实，逐项解决unresolved_facts。各阶段日期保留起止，不能只写开始日；材料要求不能丢弃；原文没有的断言应删除。重新输出可展示的答案及assessment，不输出审查意见。'
             request[1]['content']=json.dumps(payload,ensure_ascii=False,separators=(',',':'))
             repaired_answer=workflow.model(state,'format:repair:'+str(index),request,'none',json_mode=True,tools_enabled=False)
             state['format_calls']+=1
             value,removed=prune_invented_roles(group,_parse_json(repaired_answer.content));pruned+=removed;repaired=True
-            value,adjusted=clarify_temporal_framing(frame,dates,value);framing_adjustments+=adjusted
+            value,removed=remove_unverified_gaps(group,value);pruned+=removed
+            value,adjusted=clarify_temporal_framing(temporal_frame,dates,value);framing_adjustments+=adjusted
             missing=warnings(value)
-        if missing and intent(state['query'])=='overview':
+        if missing and comprehensive:
             value,source_completions=restore_critical_source_facts(group,value)
             missing=warnings(value)
         assessment=value.get('assessment') or {}
-        if set(assessment)!={'relevant','evidence_sufficient','supported','essential_coverage','issues'}:
+        required={'relevant','evidence_sufficient','supported','essential_coverage','issues'}
+        if (not required.issubset(assessment) or set(assessment)-required-{'scope'}
+                or ('scope' in assessment and assessment['scope'] not in {'complete','partial','none'})):
             raise ModelError('answer_review_invalid')
-        accepted=bool(assessment['relevant'] and assessment['evidence_sufficient'] and
+        partial=bool(assessment.get('scope')=='partial' and value.get('unknowns') and not task['complete_requested'])
+        accepted=bool(assessment['relevant'] and (assessment['evidence_sufficient'] or partial) and
                       assessment['supported'] and assessment['essential_coverage'] and not missing)
+        fallback=False
+        rejected_warnings=list(missing)
+        if not accepted and not task['complete_requested']:
+            facts=answer_task.source_quotes(group,task)
+            if facts:
+                # A source quotation is a new, directly checked answer, not a
+                # pass for the failed model draft. All text must exist in the
+                # cited current read. Never use this for complete-list claims.
+                quotes=[{'text':'原文可确认：\n'+ '\n'.join('- '+f['text'] for f in facts),
+                         'citations':list(dict.fromkeys(f['key'] for f in facts))}]
+                candidate={'paragraphs':quotes,'unknowns':[]}
+                if not warnings(candidate):
+                    value=candidate;accepted=True;fallback=True;partial=True;missing=[]
+                    unknowns.append('已保留可直接核验的相关原文；其余内容本轮尚未形成可靠回答。')
         allowed={r['key'] for r in group}
         for paragraph in value.get('paragraphs',[]) if accepted else []:
             if not paragraph.get('citations') or any(k not in allowed for k in paragraph['citations']):
@@ -488,20 +607,39 @@ def generate(workflow, state, format_prompt):
             paragraphs.append(paragraph)
         if assessment['relevant'] and not accepted:
             unknowns.append('本轮关于《'+group[0]['title']+'》的证据或答案检查未充分通过，暂未列入回答。')
-        if accepted and intent(state['query'])!='overview':
-            unknowns.extend(value.get('unknowns',[]) if payload['scope']['document_complete'] else [])
-        checks.append({'document_id':document_id,'method':'local_model_review_against_original',
+        if accepted and (intent(state['query'])!='overview' or partial):
+            unknowns.extend(('尚未核实：'+v for v in answer_task.candidate_unknowns(task,value.get('unknowns',[]))))
+        checks.append({'document_id':document_id,'method':'bounded_source_quote_fallback' if fallback else 'local_model_review_against_original',
                        'rewritten':draft.content!=reviewed.content,'assessment':assessment,
+                       'answer_scope':'partial' if partial else 'complete' if accepted else 'none',
+                       'summary_rewrite_requested':needs_summary,
+                       'rejected_draft_warnings':rejected_warnings if fallback else [],
                        'fact_guard':{'unresolved':len(missing),'repaired':repaired},
                        'removed_unsupported_clauses':pruned,
                        'source_fact_completions':source_completions,
                        'temporal_framing_adjustments':framing_adjustments,
                        'temporal_availability':dates['availability'],
                        'accepted_paragraphs':len(value.get('paragraphs',[])) if accepted else 0})
+    owners={row['key']:row for group in groups.values() for row in group}
+    shown={owners[key]['document_id'] for p in paragraphs for key in p['citations']}
+    # Multiple subjects already get source-derived headings in the frontend.
+    # Preserve the name when only one recommended subject survives review.
+    if len(shown)==1 and paragraphs and task['objective'] in {'recommend','list'}:
+        title=owners[paragraphs[0]['citations'][0]]['title']
+        title=re.sub(r'^【[^】]+】\s*[-—－]?\s*','',title).strip()
+        title=re.sub(r'([\\`*_\[\]<>])',r'\\\1',title)
+        if title not in paragraphs[0]['text']:
+            paragraphs[0]['text']='**'+title+'**\n\n'+paragraphs[0]['text']
     if len(paragraphs)>8: raise ModelError('local_read_budget_exceeded')
     pipeline=(state.get('retrieval_pipeline') or [{}])[0]
+    if not groups:
+        unknowns.append('当前已收录且可访问的资料中，未找到能直接回答本题的依据；这不代表其他未收录资料也没有相关信息。')
     if pipeline.get('bounded') or pipeline.get('unread_candidates'):
         unknowns.append('本轮按容量读取了部分相关资料，未核实全部相关资料。')
+    if pipeline.get('outside_year_scope'):
+        unknowns.append('已选资料中的明确日期不属于本次所问年份，本轮未取得所问年份的有效依据。')
+    if pipeline.get('excluded_document_ids') and not groups:
+        unknowns.append('本轮排除已讨论事项后，未取得其他事项的有效依据。')
     for title in pipeline.get('unmatched_subjects',[]):
         unknowns.append('本轮未取得《'+title+'》的有效依据。')
     state['answer']=json.dumps({'paragraphs':paragraphs,'unknowns':list(dict.fromkeys(unknowns))[:2]},ensure_ascii=False)

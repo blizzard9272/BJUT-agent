@@ -16,6 +16,7 @@ AUDIENCES = {
 # This is vocabulary, not a document/competition-specific answer or whitelist.
 COMPETITION = re.compile(r'竞赛|比赛|赛事|大赛')
 CONVERSATIONAL = set('请 请你 请帮 帮我 告诉 我 一下 相关 信息 介绍 概况 概览 总结 主要 内容 可以 参与 参加 哪些 什么 需要 怎么 如何 是否 多少 时候 时间 本科生 学生 通知 报名 要求 方式 详细 全部 完整 奖项 资格 答辩 作品 联系 有什么 有啥 都有 能够 能不能 可不可以 看看 说说 讲讲'.split())
+CONVERSATIONAL.update('还有 其他 其它 别的 有没有 没有 值得 推荐 合适 适合 了解 想想 我想 一些 同类 事项 换一批 再来一批'.split())
 
 
 def today():
@@ -119,7 +120,8 @@ def date_evidence(text, title='', *, as_of=None, published_at=None):
                     year=int(match['year']) if match['year'] else None
                     point=date(year,int(match['month']),int(match['day'])) if year else None
                     tail=paragraph[match.end():match.end()+8]
-                    deadline=bool(re.search(r'截止|截至|最晚|之前|前|至',prefix[-30:]+tail))
+                    deadline=bool(re.search(r'截止|截至|最晚|之前|前|至',prefix[-30:]+tail)
+                                  or (phase=='registration' and re.search(r'即日起\s*[—–~～-]\s*$',prefix[-15:])))
                     starts=bool(re.search(r'开始|起始|启动|自|从',prefix[-25:]) or re.match(r'\s*(?:起|开始)',tail))
                     start=None;end=point
                     if not point:status='unknown'
@@ -192,6 +194,80 @@ def missing_participant_ranges(evidence,answer):
     wanted=[fact for row in evidence for fact in participant_ranges(row['excerpt'])]
     obtained={tuple(f['range']) for f in participant_ranges('\n'.join(p.get('text','') for p in answer.get('paragraphs',[])))}
     return [fact for fact in wanted if tuple(fact['range']) not in obtained]
+
+
+TENTATIVE = re.compile(r'拟定|暂定|计划|预计|拟于|初定|暂拟')
+COARSE_DATE = re.compile(r'(?:(?P<year>20\d{2})年)?(?P<month>\d{1,2})月(?P<period>上旬|中旬|下旬|初|中|末|底)')
+
+
+def dated_clauses(text):
+    """Associate a date with its own action and modality, not a nearby date."""
+    for clause in re.split(r'[。；;\n]',text):
+        if re.search(r'发布时间|收录时间|阅读人数',clause):continue
+        matches=sorted([*DATE.finditer(clause),*COARSE_DATE.finditer(clause)],key=lambda m:m.start())
+        for match in matches:
+            if re.match(r'\s*(?:人|队|组|项|年级|级|届|%)',clause[match.end():]):continue
+            before=clause[:match.start()]
+            # A comma can separate event and application facts sharing a date.
+            local=before[max(before.rfind('，'),before.rfind(','))+1:]
+            after=re.split(r'[，,]',clause[match.end():],maxsplit=1)[0]
+            found=[(m.end(),phase) for phase,pattern in PHASES.items() for m in pattern.finditer(local)]
+            if found:phase=max(found)[1]
+            else:
+                found=[(m.start(),phase) for phase,pattern in PHASES.items() for m in pattern.finditer(after)]
+                phase=min(found)[1] if found else None
+            period=match['period'] if match.re is COARSE_DATE else None
+            day=({'初':'early','上旬':'early','中':'mid','中旬':'mid','末':'late','底':'late','下旬':'late'}[period]
+                 if period else int(match['day']))
+            yield {'month':int(match['month']),'day':day,
+                   'year':int(match['year']) if match['year'] else None,'phase':phase,
+                   'tentative':bool(TENTATIVE.search(local) or TENTATIVE.search(after[:8])),
+                   'quote':clause.strip()}
+
+
+def date_certainty_warnings(evidence, paragraphs):
+    source=[fact for row in evidence for fact in dated_clauses(row['excerpt'])]
+    claims=list(dated_clauses('\n'.join(p.get('text','') for p in paragraphs)))
+    warnings=[]
+    for claim in claims:
+        matching=[fact for fact in source if (fact['month'],fact['day'])==(claim['month'],claim['day'])
+                  and (not fact['year'] or not claim['year'] or fact['year']==claim['year'])
+                  and (not fact['phase'] or not claim['phase'] or fact['phase']==claim['phase'])]
+        if matching and all(f['tentative'] for f in matching) and not claim['tentative']:
+            warnings.append('保留这条日期事实原文的拟定/暂定/计划口径，不能强化为已确定：'+matching[0]['quote'])
+    return list(dict.fromkeys(warnings))
+
+
+def participant_limits(text):
+    text=re.sub(r'[*_`]','',text)
+    result=[]
+    roles=re.compile(r'指导教师|指导老师|教师|老师|学生|队员|成员|每队|每组|团队|人数')
+    for clause in re.split(r'[。；;，,\n]',text):
+        for match in re.finditer(r'(不超过|不得超过|至多|最多|不高于|不少于|至少|不低于|上限(?:为|是)?|下限(?:为|是)?)\s*[：:]?\s*('+NUMBER+r')\s*(?:人|名|位)',clause):
+            actors=list(roles.finditer(clause[:match.start()]))
+            specific=[m for m in actors if m[0]!='人数']
+            if not (specific or actors):continue
+            actor=(specific or actors)[-1][0]
+            role='instructor' if re.search(r'教师|老师',actor) else 'team'
+            kind='minimum' if match[1] in {'不少于','至少','不低于'} or match[1].startswith('下限') else 'maximum'
+            value=number_value(match[2])
+            if value is not None:result.append({'role':role,'kind':kind,'value':value,'quote':clause.strip()})
+    return result
+
+
+def answer_integrity_warnings(evidence, paragraphs):
+    """Check asserted constraints, without requiring every source detail."""
+    text='\n'.join(p.get('text','') for p in paragraphs).strip()
+    problems=[]
+    tail=re.sub(r'[。；;，,：:\s”"）)]*$','',text)
+    if re.search(r'(?:不超过|不得超过|不少于|不低于|不高于|至少|至多|最多|最少|须提交|需提交|分别为|截止至|不晚于|上限(?:为|是)?|下限(?:为|是)?)$',tail):
+        problems.append('回答在条件或数量中间结束，必须写完该事实，不能输出半句。')
+    wanted=[f for row in evidence for f in participant_limits(row['excerpt'])]
+    for claim in participant_limits(text):
+        matching=[f for f in wanted if (f['role'],f['kind'])==(claim['role'],claim['kind'])]
+        if matching and not any(f['value']==claim['value'] for f in matching):
+            problems.append('保留已写出的同一人员角色及人数上下限，不能把学生和指导教师的限制混用：'+matching[0]['quote'])
+    return list(dict.fromkeys(problems))
 
 
 def safe_rewrite(original, rewritten):

@@ -130,7 +130,12 @@ class Portal:
             'complete':True,'deferred_entries':int(category=='院部处工作信息')}],
             'notices':notices,'failures':[],'request_count':1}
 
-def test_partial_baseline_two_sweeps_update_identity_and_restart_receipt(service_fixture):
+def test_partial_baseline_two_sweeps_update_identity_and_restart_receipt(service_fixture, monkeypatch):
+    class AtBaseline(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026,10,22,12,tzinfo=TZ).astimezone(tz or timezone.utc)
+    monkeypatch.setattr('p33_service.datetime', AtBaseline)
     service,memory,builds=service_fixture
     portal=Portal();service.client=portal
     service.normal_sync_state()
