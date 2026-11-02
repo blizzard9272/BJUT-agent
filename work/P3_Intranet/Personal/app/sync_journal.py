@@ -24,8 +24,12 @@ def restriction_confirmed(evidence, title_hash):
 
 
 class SyncJournal:
-    def __init__(self, home, writer):
-        self.path = Path(home) / 'private' / 'time-sync-journal.json'
+    def __init__(self, home, writer, namespace=None):
+        folder = Path(home) / 'private'
+        if namespace:
+            if namespace != 'backfill': raise ValueError('sync_namespace_invalid')
+            folder = folder / namespace
+        self.path = folder / 'time-sync-journal.json'
         self.archive = self.path.with_name('baseline-time-sync-progress.json')
         self.writer = writer
 
@@ -89,6 +93,7 @@ class SyncJournal:
                  else 'retry_pending' if reason in TRANSIENT and attempts < 2 else 'review_required')
         value['gaps'][key] = {**old, 'gap_id': key, 'category': category,
             'entry_title_sha256': title_hash, 'cursor': cursor, 'reason': reason, 'state': state,
+            'original_reason': old.get('original_reason') or old.get('reason') or reason,
             'restriction_confirmed': confirmed, 'automatic_attempts': attempts,
             'last_event':event_id,
             'automatic_retry': state == 'retry_pending', 'permanently_ignored': False,

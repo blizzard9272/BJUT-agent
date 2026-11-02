@@ -259,27 +259,31 @@ async function portalRequest(path, { method = 'GET', body, signal } = {}) {
 export function readPortalStatus(signal) { return portalRequest('/status', { signal }) }
 export function connectPortal(signal) { return portalRequest('/portal/connect', { method: 'POST', signal, body: {} }) }
 export function verifyPortal(signal) { return portalRequest('/portal/verify', { method: 'POST', signal, body: {} }) }
-export function discoverPortal(signal) { return portalRequest('/portal/discover', { method: 'POST', signal, body: {} }) }
-export function disconnectPortal(signal) { return portalRequest('/portal/disconnect', { method: 'POST', signal, body: {} }) }
 export function approvePortalDestination(destinationId, signal) {
   if (typeof destinationId !== 'string' || !/^[a-f0-9]{64}$/.test(destinationId)) throw new Error('校园目的地址核验值无效。')
   return portalRequest('/portal/approve-destination', { method: 'POST', body: { destination_id: destinationId }, signal })
 }
 export function savePortalSettings(settings, signal) { return portalRequest('/sync-settings', { method: 'PUT', body: settings, signal }) }
-export function startPortalSync(scope, signal) { return portalRequest('/sync', { method: 'POST', body: scope, signal }) }
-export function startInitialPortalSync(signal) { return portalRequest('/sync/initial', { method: 'POST', body: {}, signal }) }
 export function startIncrementalPortalSync(signal) { return portalRequest('/sync/incremental', { method: 'POST', body: {}, signal }) }
 export function resumePortalSync(runId, signal) {
   if (typeof runId !== 'string' || !/^[a-f0-9]{32}$/.test(runId)) throw new Error('同步任务标识无效。')
   return portalRequest('/runs/' + runId + '/resume', { method: 'POST', body: {}, signal })
 }
 export function readPortalSyncState(signal) { return portalRequest('/sync-state', { signal }) }
-export function importPortalList(limit, signal) {
-  if (!Number.isInteger(limit) || limit < 2 || limit > 20) throw new Error('请选择 2 至 20 篇资料。')
-  return portalRequest('/notices/import-list', { method: 'POST', body: { category: '校发通知', limit }, signal })
+export function startHistoricalSync(dateFrom,dateTo,signal) {
+  return portalRequest('/sync/backfill',{method:'POST',body:{date_from:dateFrom,date_to:dateTo},signal})
 }
+export function readProcessingIssues(options={},signal) {
+  const query=new URLSearchParams()
+  for(const [key,value] of Object.entries(options)) if(value)query.set(key==='scope'?'batch':key,value)
+  return portalRequest('/processing-issues?'+query.toString(),{signal})
+}
+export function readProcessingIssue(id,signal) { return portalRequest('/processing-issues/'+id,{signal}) }
+export function recoverProcessingIssue(id,revision,requestId,signal,verifyUnconfirmed=false) {
+  return portalRequest('/processing-issues/'+id+'/recover',{method:'POST',body:{expected_revision:revision,request_id:requestId,verify_unconfirmed:verifyUnconfirmed},signal})
+}
+export function readProcessingRecovery(id,signal) { return portalRequest('/processing-recoveries/'+id,{signal}) }
 export function cancelPortalSync(signal) { return portalRequest('/sync/cancel', { method: 'POST', body: {}, signal }) }
-export function readPortalRuns(signal) { return portalRequest('/runs?limit=20', { signal }) }
 export function readPortalNotices({ dateFrom, dateTo, category, signal } = {}) {
   const params = new URLSearchParams()
   if (dateFrom) params.set('date_from', dateFrom)

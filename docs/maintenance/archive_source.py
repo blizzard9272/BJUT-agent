@@ -27,6 +27,9 @@ REQUIRED = {
     'work/P3_Intranet/Personal/frontend/package-lock.json',
     'work/P3_Intranet/Personal/frontend/src/components/PortalWorkspace.vue',
     'work/P3_Intranet/Personal/tools/P33.ps1',
+    'work/P3_Intranet/Personal/tools/SetupAssets.ps1',
+    'work/P3_Intranet/Personal/AssetRuntime/requirements.lock.txt',
+    'work/P3_Intranet/Personal/AssetRuntime/office-runtime.example.json',
     'docs/SETUP.md', 'docs/ARCHITECTURE.md', 'docs/VERSION_CONTROL.md',
     'docs/releases/v0.1.0.md', 'docs/maintenance/archive_source.py',
 } | {f'backend/migrations/versions/{v}.py' for v in ('p1_0001', 'p2_0002', 'p3_0003', 'p3_0004')}
@@ -45,6 +48,10 @@ PRIVATE_PROBES = (
     'work/P3_Intranet/Personal/portal/node_modules/playwright/index.mjs',
     'work/P3_Intranet/Ollama/models/blobs/example', 'work/releases/example/source.zip',
     'output/example.png', '.playwright-cli/example.yml', 'unknown-private-file.txt',
+    'work/P3_Intranet/Personal/AssetRuntime/.venv/pyvenv.cfg',
+    'work/P3_Intranet/Personal/AssetRuntime/office-runtime.json',
+    'work/P3_Intranet/Personal/AssetRuntime/downloads/private-package.tar.gz',
+    'work/P3_Intranet/Personal/AssetRuntime/office-root/program/soffice',
 )
 PRIVATE_PARTS = {'.venv', 'node_modules', 'dist', '__pycache__', '.pytest_cache', 'private',
     '.private', 'runtime', 'runs', 'targets', 'backups', 'uploads', 'models', 'edge-profile'}
@@ -95,7 +102,9 @@ def allowed_source(relative):
         if folder == 'portal':
             return len(parts) == 5 and (name.endswith('.mjs') or name in {'package.json', 'package-lock.json'})
         if folder == 'tools':
-            return len(parts) == 5 and name in {'P33.ps1', 'upgrade_conversations.py'}
+            return len(parts) == 5 and name in {'P33.ps1', 'upgrade_conversations.py', 'upgrade_processing.py', 'upgrade_assets.py', 'asset_backup.py', 'SetupAssets.ps1'}
+        if folder == 'AssetRuntime':
+            return len(parts) == 5 and name in {'requirements.lock.txt', 'office-runtime.example.json'}
         if folder == 'frontend':
             return frontend_source(parts[4:])
     return False

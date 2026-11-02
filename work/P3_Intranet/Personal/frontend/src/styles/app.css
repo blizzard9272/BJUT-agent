@@ -18,7 +18,8 @@
 .markdown-content ul, .markdown-content ol { margin: 8px 0 14px; padding-left: 1.5em; }
 .markdown-content li + li { margin-top: 4px; }
 .markdown-content blockquote { margin: 12px 0; padding: 2px 12px; border-left: 3px solid var(--line); color: var(--muted); }
-.markdown-content pre, .markdown-content table { display: block; max-width: 100%; overflow-x: auto; }
+.markdown-content pre { display: block; max-width: 100%; overflow-x: auto; }
+.markdown-content table { display: table; width:100%; max-width:none; overflow:visible; }
 .markdown-content pre { padding: 12px; border-radius: 8px; background: var(--surface-muted, #f4f8fa); white-space: pre-wrap; }
 .markdown-content code { overflow-wrap: anywhere; }
 .paragraph-citations { display: flex; flex-wrap: wrap; gap: 4px; margin: -4px 0 12px; }
@@ -144,6 +145,13 @@ body:has(dialog[open]), body.mobile-menu-open { overflow: hidden; }
 .answer-unknowns ul { margin: 0; padding-left: 1.35em; }
 .answer-unknowns li + li { margin-top: 4px; }
 .agent-web-notice { margin: 0 0 12px; }
+.source-quote-details { margin-top:20px; padding-top:14px; border-top:1px solid var(--border); font-size:13px; }
+.source-quote-details summary { cursor:pointer; color:var(--muted); }
+@media (min-width:1280px) {
+  .conversation-workspace.has-source:has(.source-attachment) {
+    grid-template-columns:minmax(0,1fr) clamp(340px,55%,680px);
+  }
+}
 .answer-loading { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); font-size: 14px; line-height: 1.6; }
 .loading-dots { display: inline-flex; align-items: center; gap: 4px; height: 12px; }
 .loading-dots i { width: 4px; height: 4px; border-radius: 50%; background: var(--accent); opacity: .35; animation: answer-loading-pulse 1.15s ease-in-out infinite; }

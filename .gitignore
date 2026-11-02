@@ -59,6 +59,10 @@
 !/work/P3_Intranet/Personal/frontend/
 !/work/P3_Intranet/Personal/tests/
 !/work/P3_Intranet/Personal/tools/
+!/work/P3_Intranet/Personal/AssetRuntime/
+/work/P3_Intranet/Personal/AssetRuntime/*
+!/work/P3_Intranet/Personal/AssetRuntime/requirements.lock.txt
+!/work/P3_Intranet/Personal/AssetRuntime/office-runtime.example.json
 /work/P3_Intranet/Personal/app/*
 !/work/P3_Intranet/Personal/app/*.py
 /work/P3_Intranet/Personal/tests/*
@@ -66,6 +70,10 @@
 /work/P3_Intranet/Personal/tools/*
 !/work/P3_Intranet/Personal/tools/P33.ps1
 !/work/P3_Intranet/Personal/tools/upgrade_conversations.py
+!/work/P3_Intranet/Personal/tools/upgrade_processing.py
+!/work/P3_Intranet/Personal/tools/upgrade_assets.py
+!/work/P3_Intranet/Personal/tools/asset_backup.py
+!/work/P3_Intranet/Personal/tools/SetupAssets.ps1
 /work/P3_Intranet/Personal/portal/*
 !/work/P3_Intranet/Personal/portal/*.mjs
 !/work/P3_Intranet/Personal/portal/package.json

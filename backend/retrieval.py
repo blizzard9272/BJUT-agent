@@ -1,6 +1,7 @@
 """Verified SQLite evidence with BM25 and opt-in Bailian semantic retrieval."""
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from hashlib import sha256
 import json
@@ -183,7 +184,7 @@ def normalize_query(query: str) -> str:
     return query
 
 
-def load_snapshot(db_path):
+def _load_snapshot(db_path, *, validate_documents=True, include_corpus=True):
     """Shared local validity check; revalidation never embeds or re-ranks a question."""
     try:
         with closing(connect(db_path)) as c:
@@ -197,21 +198,63 @@ def load_snapshot(db_path):
             revisions = dict(c.execute('SELECT document_id,revision FROM document_status_state')) if 'document_status_state' in tables else {}
             for document in documents.values():
                 document['status_revision'] = revisions.get(document['id'], 0)
-                if manifest.get(str(document['id'])) != source_fingerprint(document,db_path):
+                if validate_documents and manifest.get(str(document['id'])) != source_fingerprint(document,db_path):
                     raise IndexUnavailable('资料已变化，检索索引需要重建，暂不返回旧片段。')
             all_rows = c.execute('SELECT * FROM chunks ORDER BY id').fetchall()
             if chunk_checksum(all_rows) != state['checksum']:
                 raise IndexUnavailable('检索索引完整性检查失败，请重建索引。')
             rows = [dict(r) for r in all_rows if r['document_id'] in documents]
-            corpus = [json.loads(r['tokens_json']) for r in rows]
+            corpus = [json.loads(r['tokens_json']) for r in rows] if include_corpus else []
     except (sqlite3.Error, json.JSONDecodeError, TypeError) as error:
         raise IndexUnavailable('无法读取检索索引，请检查本地存储并重建索引。') from error
     return dict(state),documents,rows,corpus
 
 
+def load_snapshot(db_path):
+    return _load_snapshot(db_path)
+
+
+_history_evidence = ContextVar('history_evidence', default=None)
+
+
+@contextmanager
+def history_evidence_scope():
+    """Reuse validation work only within one history GET, never inference or later GETs."""
+    token = _history_evidence.set({})
+    try:
+        yield
+    finally:
+        _history_evidence.reset(token)
+
+
+def _evidence_snapshot(evidence, db_path):
+    cache = _history_evidence.get()
+    if cache is None:
+        state, documents, rows, _ = load_snapshot(db_path)
+        return documents, {r['id']: r for r in rows}
+    key = str(Path(db_path).resolve())
+    if key not in cache:
+        # History needs the cited facts, not a fresh search over every original.
+        # Still verify the entire chunk checksum and ready/version state once.
+        state, documents, rows, _ = _load_snapshot(
+            db_path, validate_documents=False, include_corpus=False)
+        cache[key] = (state, documents, {r['id']: r for r in rows}, set())
+    state, documents, current, checked = cache[key]
+    manifest = json.loads(state['manifest'])
+    for hit in evidence['hits']:
+        row = current.get(hit['chunk_id'])
+        if row is None:
+            raise IndexUnavailable('引用片段已失效。')
+        did = row['document_id']
+        if did not in checked:
+            if manifest.get(str(did)) != source_fingerprint(documents[did], db_path):
+                raise IndexUnavailable('引用资料已变化，请重新核对。')
+            checked.add(did)
+    return documents, current
+
+
 def validate_evidence(evidence, db_path=DEFAULT_DB_PATH):
-    state,documents,rows,_=load_snapshot(db_path)
-    current={r['id']:r for r in rows}
+    documents,current=_evidence_snapshot(evidence,db_path)
     for hit in evidence['hits']:
         row=current.get(hit['chunk_id'])
         if row is None:raise IndexUnavailable('引用片段已失效。')

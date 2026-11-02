@@ -4,6 +4,7 @@ import time
 REQUEST_LIMIT = 8000
 SECONDS_LIMIT = 1800
 SEGMENT_LIMIT = 40
+REQUEST_RESERVE = 32
 
 
 def new_job():
@@ -35,3 +36,17 @@ def stop_reason(state, now=None):
     if len(state.get('run_chain', [])) >= job['segment_limit']:
         return 'round_segment_limit'
     return None
+
+
+def resume_limit_reason(state, now=None):
+    """Check the actual resume limits without cancellation masking them or writes."""
+    if not state.get('daily_job'):
+        return None
+    probe = {'daily_job': {**state['daily_job'], 'cancel_requested': False},
+             'totals': dict(state.get('totals') or {}), 'run_chain': state.get('run_chain', [])}
+    reserved = int((state.get('request_reservation') or {}).get('limit', 0))
+    probe['totals']['request_count'] = probe['totals'].get('request_count', 0) + reserved
+    reason = stop_reason(probe, now)
+    if not reason and probe['totals']['request_count'] + REQUEST_RESERVE >= probe['daily_job']['request_limit']:
+        return 'round_request_limit'
+    return reason

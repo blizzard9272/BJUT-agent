@@ -285,7 +285,7 @@ def get_notice(db_path, document_id: int) -> dict | None:
     return dict(row) if row else None
 
 
-def upsert_notice(db_path, notice: dict, run_id: str) -> str:
+def upsert_notice(db_path, notice: dict, run_id: str, *, expected_fingerprint=None, expected_absent=False) -> str:
     """Save one fully-read page atomically; failed reads never call this function."""
     url = normalized_url(notice['url'])
     title = ' '.join(str(notice.get('title') or '').split())[:300]
@@ -293,7 +293,9 @@ def upsert_notice(db_path, notice: dict, run_id: str) -> str:
     from portal_categories import PORTAL_CATEGORIES, canonical_portal_category
     category = canonical_portal_category(notice.get('category')) or ''
     department = ' '.join(str(notice.get('department') or '').split())[:180] or None
-    if not title or len(body) < 80 or category not in PORTAL_CATEGORIES:
+    has_assets=any(isinstance(item,dict) and (item.get('url') or item.get('html') or item.get('bytes'))
+                   for item in (notice.get('content_assets') or [])[:100])
+    if not title or not body or (len(body) < 80 and not has_assets) or category not in PORTAL_CATEGORIES:
         raise ValueError('notice_structure_unrecognized')
     first = notice.get('first_published_at')
     latest = notice.get('latest_published_at')
@@ -311,6 +313,10 @@ def upsert_notice(db_path, notice: dict, run_id: str) -> str:
     current_time = now_utc()
     with closing(connect(db_path)) as c, c:
         old = c.execute('SELECT * FROM p33_notices WHERE source_key=? OR normalized_url=? FOR UPDATE', (key, url)).fetchone()
+        if expected_absent and old:
+            raise ValueError('processing_source_changed')
+        if expected_fingerprint is not None and not old:
+            raise ValueError('processing_source_changed')
         if old:
             old = dict(old)
             first = first or old['first_published_at']
@@ -323,9 +329,12 @@ def upsert_notice(db_path, notice: dict, run_id: str) -> str:
                 clash = c.execute("SELECT id FROM documents WHERE source_kind='web' AND url=? AND id<>?", (url, old['document_id'])).fetchone()
                 if clash:
                     raise ValueError('notice_url_conflict')
-            doc = get_document(db_path, old['document_id'])
+            locked = c.execute('SELECT * FROM documents WHERE id=? FOR UPDATE', (old['document_id'],)).fetchone()
+            doc = dict(locked) if locked else None
             if doc is None or doc.get('source_kind') != 'web':
                 raise ValueError('notice_source_invalid')
+            if expected_fingerprint is not None and (not doc.get('enabled') or doc['content_fingerprint'] != expected_fingerprint):
+                raise ValueError('processing_source_changed')
             department = department or old['department']
             fingerprint = content_fingerprint(title, body, url, department, category, first, latest,
                                               list_published_at=list_published, first_published_at_raw=first_raw,

@@ -20,11 +20,11 @@ from portal_security import matches_local_scope, query_scope, validate_portal_ur
 import portal_store as store
 from portal_categories import PORTAL_CATEGORIES, canonical_portal_category
 from sync_journal import SyncJournal
-from daily_update import new_job, stop_reason as daily_stop_reason, charge_uncertain_reservation
+from daily_update import (new_job, stop_reason as daily_stop_reason, charge_uncertain_reservation,
+                          resume_limit_reason, REQUEST_RESERVE as TIME_SYNC_REQUEST_RESERVE)
 
 TZ = ZoneInfo('Asia/Shanghai')
 TIME_SYNC_CATEGORIES = list(PORTAL_CATEGORIES)
-TIME_SYNC_REQUEST_RESERVE = 32
 # User confirmed on 2026-10-22 that these eight portal lists are newest first.
 TIME_SYNC_PUBLICATION_ORDER = 'desc'
 _CATEGORY_LOCAL_SYNC_FAILURES = {
@@ -147,6 +147,24 @@ def _write_private_json(path: Path, value: dict) -> None:
 
 
 class PersonalService:
+    def save_notice_with_assets(self, notice, run_id, **options):
+        outcome = store.upsert_notice(self.target, notice, run_id, **options)
+        if notice.get('content_assets'):
+            try:
+                import asset_store
+                if asset_store.available(self.target):
+                    parent = store.notice_for_url(self.target, notice['url'])
+                    if parent: self.assets.register_notice(notice, parent['document_id'])
+            except Exception:
+                # The notice is committed; an asset problem must not be reported as lost body text.
+                if self.processing:
+                    parent = store.notice_for_url(self.target, notice['url'])
+                    self.processing.record_event(stage='attachment', reason='attachment_asset_registration_failed',
+                        source=notice['url'], title=notice['title'], document_id=parent['document_id'] if parent else None,
+                        fingerprint=parent['content_fingerprint'] if parent else None, run_id=run_id,
+                        payload={'namespace':'normal'}, event=run_id)
+        return outcome
+
     def __init__(self, home: Path, target: Path):
         self.home = Path(home).resolve()
         self.target = Path(target).resolve()
@@ -154,8 +172,13 @@ class PersonalService:
         self._time_receipt_dir = self.home / 'private' / 'time-sync-receipts'
         self._time_state_lock = threading.RLock()
         self.sync_journal = SyncJournal(self.home, _write_private_json)
+        self.historical_journal = SyncJournal(self.home, _write_private_json, namespace='backfill')
+        self.processing = None
         self.runtime = CollectorRuntime(self.home)
         self.client: PortalClient = self.runtime.client
+        from asset_service import AssetService
+        from hybrid_search import prepare_index as prepare_asset_vectors
+        self.assets = AssetService(self.target, self.home, client=self.client, vector_builder=prepare_asset_vectors)
         self.collector_startup_error: str | None = None
         self._guard = threading.RLock()
         self._active: dict | None = None
@@ -167,6 +190,15 @@ class PersonalService:
         init_schema(self.target)
         self.recover_runs()
         self.normal_sync_state()
+        from processing_service import ProcessingManager
+        manager = ProcessingManager(self)
+        try:
+            manager.ready()
+        except ValueError as error:
+            if str(error) != 'processing_upgrade_required': raise
+        else:
+            self.processing = manager
+            manager.repo.recover_interrupted()
         self.ensure_index()
         try:
             self.runtime.start()
@@ -191,6 +223,7 @@ class PersonalService:
             return build_index(self.target)
 
     def shutdown(self):
+        self.assets.close()
         self._scheduler_stop.set()
         if self._scheduler and self._scheduler.is_alive():
             self._scheduler.join(timeout=8)
@@ -281,7 +314,7 @@ class PersonalService:
                 raise PortalError('notice_structure_unrecognized')
             notice['url'] = validate_portal_url(notice['url'], self.home / 'private')
             summary.update(listed_count=1, notices_read=1)
-            outcome = store.upsert_notice(self.target, notice, run_id)
+            outcome = self.save_notice_with_assets(notice, run_id)
             summary[outcome] += 1
             # Reuse valid chunks for unchanged content, including after restart.
             if outcome in {'added', 'updated'}:
@@ -356,7 +389,7 @@ class PersonalService:
                     notice['url'] = validate_portal_url(notice['url'], self.home / 'private')
                     if notice['url'] in seen: raise ValueError('duplicate_notice_url')
                     seen.add(notice['url'])
-                    outcome = store.upsert_notice(self.target, notice, run_id)
+                    outcome = self.save_notice_with_assets(notice, run_id)
                     row = store.notice_for_url(self.target, notice['url'])
                     saved = store.get_notice(self.target, row['document_id'])
                     if saved['body'] != notice['body'].strip() or saved['title'] != notice['title']:
@@ -419,9 +452,10 @@ class PersonalService:
             thread.start()
             return {'run_id': run_id, 'status': 'running'}
 
-    def _read_time_state(self) -> dict | None:
+    def _read_time_state(self, kind='normal') -> dict | None:
         try:
-            state = json.loads(self._time_sync_path.read_text('utf-8'))
+            path = self.home / 'private' / 'backfill-time-sync-progress.json' if kind == 'backfill' else self._time_sync_path
+            state = json.loads(path.read_text('utf-8'))
         except (OSError, ValueError, TypeError):
             return None
         if not isinstance(state, dict) or state.get('version') != 1:
@@ -430,7 +464,23 @@ class PersonalService:
 
     def _write_time_state(self, state: dict) -> None:
         with self._time_state_lock:
-            _write_private_json(self._time_sync_path, state)
+            path = self.home / 'private' / 'backfill-time-sync-progress.json' if state.get('campaign_kind') == 'backfill' else self._time_sync_path
+            _write_private_json(path, state)
+
+    def _journal_for(self, state):
+        return self.historical_journal if state.get('campaign_kind') == 'backfill' else self.sync_journal
+
+    def start_backfill(self, start: date, end: date):
+        if start > end or (end-start).days > 30 or end >= datetime.now(TZ).date():
+            raise ValueError('backfill_range_invalid')
+        prior = self._read_time_state('backfill')
+        if (self.home/'private'/'backfill-time-sync-progress.json').exists() and prior is None:
+            raise ValueError('sync_checkpoint_corrupt')
+        expired = prior and not prior.get('sweep_complete') and resume_limit_reason(prior)
+        if prior and not prior.get('sweep_complete') and not expired:
+            raise ValueError('backfill_resume_required')
+        if not self.processing: raise ValueError('processing_upgrade_required')
+        return self._begin_time_sync('backfill', start, end, automatic=True, replaces=prior if expired else None)
 
     def start_time_sync(self, kind: str, *, automatic=False) -> dict:
         if kind not in {'initial', 'incremental'}:
@@ -441,7 +491,8 @@ class PersonalService:
         prior = self._read_time_state()
         if self._time_sync_path.exists() and prior is None:
             raise ValueError('sync_checkpoint_corrupt')
-        if prior and not prior.get('campaign_complete') and not prior.get('sweep_complete') and not (
+        expired = prior and not prior.get('sweep_complete') and resume_limit_reason(prior)
+        if prior and not prior.get('campaign_complete') and not prior.get('sweep_complete') and not expired and not (
                 prior.get('campaign_kind') == 'initial' and normal['incremental_ready']):
             raise ValueError('sync_resume_required')
         if kind == 'initial':
@@ -453,7 +504,7 @@ class PersonalService:
                 raise ValueError('initial_sync_required')
             start = date.fromisoformat(normal['successful_watermark'] or str(campaign['initial_sync_to']))
             end = today
-        return self._begin_time_sync(kind, start, end, automatic=automatic)
+        return self._begin_time_sync(kind, start, end, automatic=automatic, replaces=prior if expired else None)
 
     def normal_sync_state(self) -> dict:
         """Import a traversed legacy baseline without claiming every body was read."""
@@ -479,16 +530,23 @@ class PersonalService:
                     store.set_sync_campaign(self.target, incremental_on=normal['successful_watermark'])
         return normal
 
-    def _begin_time_sync(self, kind: str, start: date, end: date, state: dict | None = None, *, automatic=False) -> dict:
+    def _begin_time_sync(self, kind: str, start: date, end: date, state: dict | None = None, *, automatic=False,
+                         replaces: dict | None = None) -> dict:
         with self._guard:
             if self._active:
                 raise RuntimeError('sync_already_running')
+            if replaces:
+                current = self._read_time_state('backfill' if kind == 'backfill' else 'normal')
+                if current != replaces or not resume_limit_reason(current):
+                    raise ValueError('sync_checkpoint_changed')
+                digest = sha256(json.dumps(current, sort_keys=True).encode('utf-8')).hexdigest()
+                _write_private_json(self.home / 'private' / 'time-sync-archives' / (digest + '.json'), current)
             if state and state.get('daily_job'):
                 if state.get('request_reservation'):
                     charge_uncertain_reservation(state)
                     self._write_time_state(state)
                 state['daily_job']['cancel_requested'] = False
-                reason = daily_stop_reason(state)
+                reason = resume_limit_reason(state)
                 if reason:
                     raise ValueError(reason)
             run_id = uuid4().hex
@@ -534,6 +592,7 @@ class PersonalService:
             self._active = {'id': run_id, 'mode': f'time_{kind}', 'cancel': cancel,
                             'started_at': datetime.now(timezone.utc).isoformat()}
             thread = threading.Thread(target=self._run_time_sync, args=(run_id, cancel),
+                                      kwargs={'checkpoint_kind': 'backfill'} if kind == 'backfill' else {},
                                       name='p33-time-sync-' + run_id[:8], daemon=True)
             thread.start()
             return {'run_id': run_id, 'status': 'running', 'campaign_kind': kind,
@@ -547,11 +606,15 @@ class PersonalService:
 
     def resume_time_sync(self, run_id: str) -> dict:
         receipt = self.sync_journal.receipt(run_id)
+        if not receipt:
+            receipt = self.historical_journal.receipt(run_id)
         if receipt:
             return {'run_id':run_id, 'status':'complete' if receipt.get('complete') else 'incomplete',
                     'reused':True, 'sweep_complete':True, 'date_from':receipt['date_from'],
                     'date_to':receipt['date_to'], 'gap_count':receipt.get('gap_count',0)}
         state = self._read_time_state()
+        if not state or state.get('run_id') != run_id:
+            state = self._read_time_state('backfill')
         if not state or state.get('campaign_complete') or state.get('run_id') != run_id:
             raise ValueError('sync_checkpoint_unavailable')
         row = store.get_run(self.target, run_id)
@@ -564,7 +627,7 @@ class PersonalService:
 
     def _time_coverage(self, state: dict) -> list[dict]:
         rows = []
-        gaps = self.sync_journal.public()['gaps']
+        gaps = self._journal_for(state).public()['gaps']
         for category in TIME_SYNC_CATEGORIES:
             item = state['categories'][category]
             rows.append({
@@ -597,7 +660,7 @@ class PersonalService:
             'sweep_complete':bool(state.get('sweep_complete')),
             'sweep_id':state.get('sweep_id',run_id),'run_chain':state.get('run_chain',[run_id]),
             'sweep_totals':state.get('totals',run),
-            **self.sync_journal.public(),
+            **self._journal_for(state).public(),
             'categories': self._time_coverage(state), 'active_category': active_category,
             'page_limit': int(store.get_settings(self.target)['page_limit']),
             'item_limit': int(store.get_settings(self.target)['item_limit']),
@@ -606,8 +669,9 @@ class PersonalService:
             'error_stage': state.get('error_stage'),
         }
 
-    def _run_time_sync(self, run_id: str, cancel: threading.Event, timeout: int = 900) -> None:
-        state = self._read_time_state()
+    def _run_time_sync(self, run_id: str, cancel: threading.Event, timeout: int = 900, checkpoint_kind='normal') -> None:
+        state = self._read_time_state(checkpoint_kind)
+        journal = self._journal_for(state or {})
         settings = store.get_settings(self.target)
         settings['request_limit'] = min(400, int(settings['request_limit']))
         settings['delay_ms'] = max(1000, int(settings['delay_ms'])) if state and state.get('daily_job') else settings['delay_ms']
@@ -697,7 +761,7 @@ class PersonalService:
                             'retryOnly': bool(category_state.get('read_retry')),
                             'publicationOrder': state.get('publication_order'),
                             'listDateFrom': state.get('verification_date_from') or state['date_from'],
-                            'skipTitleHashes':self.sync_journal.skipped(category),
+                            'skipTitleHashes':journal.skipped(category),
                             'deadlineAt':int((time.time() + max(0, deadline-time.monotonic()))*1000),
                         }
                         if category_state.get('read_retry'):
@@ -784,12 +848,14 @@ class PersonalService:
                     failures = result.get('failures') or []
                     attachment_failures = [item for item in failures
                                            if str(item.get('reason') or '').startswith('attachment')]
-                    body_failures = [item for item in failures if item not in attachment_failures]
+                    deferred_failures = [item for item in failures if item.get('reason') in {'request_limit','cancelled'}]
+                    body_failures = [item for item in failures if item not in attachment_failures and item not in deferred_failures]
                     detached_failures = 0
-                    if self.sync_journal.public()['incremental_ready']:
+                    if journal.public()['incremental_ready'] or state.get('campaign_kind') == 'backfill':
                         for cursor in category_result.get('failed_cursors') or []:
                             reason = cursor.get('reason') or (body_failures[0].get('reason') if body_failures else 'read_failed')
-                            detached_failures += int(self.sync_journal.record_gap(pending_category,cursor,reason,event_id=receipt_name))
+                            detached_failures += int(journal.record_gap(pending_category,{**cursor,'run_id':run_id,
+                                'date_from':state['date_from'],'date_to':state['date_to']},reason,event_id=receipt_name))
                         if detached_failures:
                             budget_pending=bool(result.get('request_limit_hit') or result.get('cancelled'))
                             category_result = {**category_result,
@@ -810,7 +876,9 @@ class PersonalService:
                             save_errors.append('cancelled')
                             break
                         if not notice.get('in_scope', True):
-                            known_pending=self.sync_journal.is_pending(pending_category,notice.get('entry_title_sha256'))
+                            if state.get('campaign_kind') == 'backfill':
+                                continue
+                            known_pending=journal.is_pending(pending_category,notice.get('entry_title_sha256'))
                             if not notice.get('overlap_verification') or not (
                                     known_pending or store.notice_for_url(self.target, notice['url'])):
                                 continue
@@ -819,23 +887,36 @@ class PersonalService:
                             if notice['category'] != pending_category:
                                 raise ValueError('category_mismatch')
                             notice['url'] = validate_portal_url(notice['url'], self.home / 'private')
-                            outcome = store.upsert_notice(self.target, notice, run_id)
-                            self.sync_journal.resolve(pending_category,notice.get('entry_title_sha256'))
+                            outcome = self.processing.save_notice(notice, run_id, state['campaign_kind']) if self.processing else self.save_notice_with_assets(notice, run_id)
+                            journal.resolve(pending_category,notice.get('entry_title_sha256'))
                             state['run'][outcome] += 1
                             state['totals'][outcome] += 1
                             changed |= outcome in {'added', 'updated'}
                             row = store.notice_for_url(self.target, notice['url'])
                             if row:
+                                if self.processing:
+                                    self.processing.record_attachments(notice,row,run_id,state['campaign_kind'])
                                 for index, attachment in enumerate(notice.get('attachments') or []):
                                     try:
-                                        changed |= self._save_attachment(row['source_key'], index, attachment)
+                                        changed |= self._save_attachment(row['source_key'], int(attachment.get('source_index',index)), attachment)
                                     except Exception:
+                                        if self.processing:
+                                            self.processing.record_attachments({**notice,'attachment_failure_links':[
+                                                {'url':attachment['url'],'index':int(attachment.get('source_index',index)),
+                                                 'reason':'attachment_save_failed','snapshot':self.processing.repo.snapshot(attachment)}]},
+                                                row,run_id,state['campaign_kind'])
                                         state['run']['attachment_failures'] += 1
                                         state['totals']['attachment_failures'] += 1
                         except Exception:
-                            read_failures += 1
-                            save_errors.append('notice_save_failed')
-                    if changed:
+                            if not self.processing:
+                                read_failures += 1
+                                save_errors.append('notice_save_failed')
+                            else:
+                                state['totals']['store_failures'] = state['totals'].get('store_failures',0)+1
+                    if self.processing:
+                        self.processing.index(run_id, changed=changed, namespace='backfill' if state['campaign_kind']=='backfill' else 'normal',
+                            deadline=time.time()+max(0,deadline-time.monotonic()))
+                    elif changed:
                         from retrieval import build_index
                         build_index(self.target)
                     else:
@@ -855,6 +936,8 @@ class PersonalService:
                         category_state['range_boundary'] = category_result['range_boundary']
                     run_stats = state['run']
                     totals = state['totals']
+                    run_stats['deferred_read_events'] = run_stats.get('deferred_read_events',0)+len(deferred_failures)
+                    totals['deferred_read_events'] = totals.get('deferred_read_events',0)+len(deferred_failures)
                     run_stats['pages_seen'] += int(category_result.get('pages', 0))
                     totals['pages_seen'] += int(category_result.get('pages', 0))
                     run_stats['category_pages'][pending_category] += int(category_result.get('pages', 0))
@@ -959,16 +1042,16 @@ class PersonalService:
                     error_code = 'coverage_incomplete'
                 if complete:
                     state['sweep_complete'] = True
-                    self.sync_journal.import_baseline(state)
-                    body_complete = self.sync_journal.public()['body_coverage_complete']
+                    journal.import_baseline(state)
+                    body_complete = not journal.public()['gaps'] if state['campaign_kind']=='backfill' else journal.public()['body_coverage_complete']
                     state['campaign_complete'] = body_complete
                     error_code = None if body_complete else 'persistent_gaps'
-                    self.sync_journal.finish(state,self._time_summary(state,run_id,
+                    journal.finish(state,self._time_summary(state,run_id,
                         complete=body_complete,error_code=error_code,resumable=False))
                     if state['campaign_kind'] == 'initial':
                         store.set_sync_campaign(self.target, initial_from=state['date_from'],
                                                 initial_to=state['date_to'], initial_complete=body_complete)
-                    else:
+                    elif state['campaign_kind'] == 'incremental':
                         store.set_sync_campaign(self.target, incremental_on=state['date_to'])
                     complete = body_complete
                 self._write_time_state(state)
@@ -985,6 +1068,10 @@ class PersonalService:
         if state and state.get('request_reservation'):
             charge_uncertain_reservation(state)
             self._write_time_state(state)
+        if self.processing and error_code and error_code not in {'persistent_gaps','cancelled','request_limit',
+                'page_limit','item_limit','run_limit_reached','round_request_limit','round_time_limit','round_segment_limit'}:
+            self.processing.record_event(stage='enumeration',reason=error_code,source=state.get('sweep_id',run_id) if state else run_id,
+                title='通知更新范围未完成',run_id=run_id,payload={'namespace':checkpoint_kind},event=run_id)
         summary = self._time_summary(state or {}, run_id, complete=complete, error_code=error_code,
                                      resumable=bool(state and not state.get('sweep_complete') and not complete),
                                      active_category=state.get('pending_category') if state else None) if state else {
@@ -1033,14 +1120,19 @@ class PersonalService:
                             job.update(status='paused', stop_reason='continuation_failed')
                             self._write_time_state(state)
 
-    def daily_update_state(self):
+    def daily_update_state(self, kind='normal'):
         with self._guard:
-            state = self._read_time_state() or {}
+            state = self._read_time_state(kind) or {}
             job = dict(state.get('daily_job') or {})
             if job:
+                unfinished = not state.get('sweep_complete') and not state.get('campaign_complete')
+                limit_reason = resume_limit_reason(state) if unfinished else None
                 if job['status'] == 'running' and not self._active:
                     job.update(status='paused', stop_reason='process_stopped')
+                if limit_reason and not self._active:
+                    job.update(status='stopped', stop_reason=limit_reason)
                 job.update(sweep_id=state.get('sweep_id'), run_id=state.get('run_id'),
+                           campaign_kind=state.get('campaign_kind'),date_from=state.get('date_from'),date_to=state.get('date_to'),
                            segments=len(state.get('run_chain', [])), totals=state.get('totals', {}),
                            elapsed_seconds=round(max(0, (job.get('finished_at') or time.time())-job['started_at']), 1),
                            categories=self._time_coverage(state), metrics=state.get('request_metrics', {}),
@@ -1048,7 +1140,8 @@ class PersonalService:
                            request_count_is_upper_bound=bool(state.get('request_count_is_upper_bound')),
                            uncertain_request_allowance=state.get('uncertain_request_allowance',0),
                            sweep_complete=bool(state.get('sweep_complete')),
-                           resumable=not state.get('sweep_complete') and daily_stop_reason(state) in {None, 'cancelled'})
+                           resumable=unfinished and not limit_reason and not self._active,
+                           restart_required=bool(unfinished and limit_reason))
             pending_path = self.home / 'private' / 'source-verification-pending.json'
             pending = json.loads(pending_path.read_text('utf-8')) if pending_path.exists() else {}
             items = pending.get('items') or []
@@ -1065,13 +1158,14 @@ class PersonalService:
 
     def cancel_sync(self):
         with self._guard:
-            state = self._read_time_state()
-            if state and state.get('daily_job') and not state.get('sweep_complete'):
-                state['daily_job'].update(cancel_requested=True, status='paused', stop_reason='cancelled')
-                self._write_time_state(state)
             active = self._active
             if not active:
                 return {'cancelling': False}
+            if active.get('mode') in {'time_initial', 'time_incremental', 'time_backfill'}:
+                state = self._read_time_state('backfill' if active['mode'] == 'time_backfill' else 'normal')
+                if state and state.get('run_id') == active['id'] and state.get('daily_job') and not state.get('sweep_complete'):
+                    state['daily_job'].update(cancel_requested=True, status='paused', stop_reason='cancelled')
+                    self._write_time_state(state)
             active['cancel'].set()
         try:
             self.client.call('cancel', timeout=3)
@@ -1125,7 +1219,7 @@ class PersonalService:
                     summary['read_failures'] += 1
                     continue
                 try:
-                    outcome = store.upsert_notice(self.target, notice, run_id)
+                    outcome = self.save_notice_with_assets(notice, run_id)
                     summary[outcome] += 1
                     changed |= outcome in {'added', 'updated'}
                     document_id = self._document_id(notice['url'])
@@ -1259,6 +1353,17 @@ class PersonalService:
         return int(row['document_id']) if row else -1
 
     def _save_attachment(self, source_key: str, index: int, attachment: dict) -> bool:
+        import asset_store
+        if asset_store.available(self.target):
+            with closing(store.connect(self.target)) as connection:
+                parent = connection.execute('SELECT document_id FROM p33_notices WHERE source_key=?', (source_key,)).fetchone()
+            if not parent: raise ValueError('asset_parent_unavailable')
+            url = validate_portal_url(attachment.get('source_url') or attachment['url'], self.home / 'private')
+            name = str(attachment.get('filename') or '通知附件.pdf')[:180]
+            asset = asset_store.register(self.target, parent['document_id'], name, 'pdf', source_url=url,
+                                        slot='url:' + sha256(url.encode()).hexdigest())
+            result = self.assets.import_bytes(parent['document_id'], name, b64decode(attachment.get('bytes') or '', validate=True), asset_id=asset['id'])
+            return not result['reused']
         from file_import import FileImportService
         from file_update import FileUpdateService
         from pdf_documents import document_pages

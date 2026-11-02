@@ -10,6 +10,8 @@ import ImportArticle from './components/ImportArticle.vue'
 import UploadDocument from './components/UploadDocument.vue'
 import FaqWorkspace from './components/FaqWorkspace.vue'
 import PortalWorkspace from './components/PortalWorkspace.vue'
+import WorkspaceSubnav from './components/WorkspaceSubnav.vue'
+import ProcessingIssues from './components/ProcessingIssues.vue'
 import ChatWorkspace from './components/ChatWorkspace.vue'
 import { readFaqs, readSearch, readAgentAnswer, resetAgentThread, sameSource, openPortalSource } from './api'
 import { copyableAnswerText } from './answerPresentation'
@@ -24,8 +26,13 @@ const personalSpaceId = ref('')
 const managedChat = ref(null)
 const chatSidebar = ref({ items: [], active: '', loading: true, error: '', hasMore: false })
 const localModelReady = ref(false)
-const locationHash = ref(window.location.hash)
-const materialsOpen = computed(() => /^#materials(?:\/(?:\d+|import|upload|faqs(?:\/(?:new|\d+))?))?(?:\?|$)/.test(locationHash.value))
+function normalizeWorkspaceRoute(hash) {
+  return hash.replace(/^#materials\/issues(?=\?|$)/, '#portal/issues')
+}
+const locationHash = ref(normalizeWorkspaceRoute(window.location.hash))
+if(locationHash.value!==window.location.hash)history.replaceState(null,'',locationHash.value)
+const materialsOpen = computed(() => /^#materials(?:\/(?:\d+|import|upload|issues|faqs(?:\/(?:new|\d+))?))?(?:\?|$)/.test(locationHash.value))
+const issuesOpen = computed(() => /^#portal\/issues(?:\?|$)/.test(locationHash.value))
 const portalOpen = computed(() => /^#portal(?:$|\/|\?)/.test(locationHash.value))
 const workspaceOpen = computed(() => materialsOpen.value || portalOpen.value)
 const faqManagementOpen = computed(() => /^#materials\/faqs(?:\/|\?|$)/.test(locationHash.value))
@@ -37,7 +44,8 @@ function routeChanged() {
   const wasMaterials = materialsOpen.value
   if (!wasWorkspace) { chatScroll = window.scrollY; chatFocus = document.activeElement }
   if (wasMaterials) materialsHash = locationHash.value
-  locationHash.value = window.location.hash
+  locationHash.value = normalizeWorkspaceRoute(window.location.hash)
+  if(locationHash.value!==window.location.hash)history.replaceState(null,'',locationHash.value)
   if (materialsOpen.value) materialsHash = locationHash.value
   nextTick(() => {
     if (!workspaceOpen.value && wasWorkspace) {
@@ -46,7 +54,10 @@ function routeChanged() {
     } else if (workspaceOpen.value && !wasWorkspace) window.scrollTo(0, 0)
   })
 }
-function openMaterials() { window.location.hash = materialsOpen.value ? window.location.hash : materialsHash }
+function openMaterials() {
+  const hash=materialsOpen.value?window.location.hash:materialsHash
+  window.location.hash=/^#materials\/faqs(?:\/|\?|$)/.test(hash)?'#materials':hash
+}
 function openPortal() { window.location.hash = '#portal' }
 function documentUpdated(documentId, broadcast = true) {
   const affected = retrieval.value?.hits.some(hit => hit.document_id === documentId)
@@ -54,11 +65,11 @@ function documentUpdated(documentId, broadcast = true) {
   if (affected || answerLoading.value) {
     cancelAnswer(); sourceOpen.value = false
     answer.value = null; retrieval.value = null; generated.value = null
-    answerError.value = '依据资料已更新或状态已变化，历史回答需重新查询；关联标准问答待复核。'
+    answerError.value = personalSpace.value?'依据资料已变化，请重新提问。':'依据资料已更新或状态已变化，历史回答需重新查询；关联标准问答待复核。'
   }
   loadQuestions()
   if (broadcast) sourceChannel?.postMessage({ documentId })
-  notify('资料已变更，关联标准问答待复核。')
+  notify(personalSpace.value?'资料已变更，相关问题请重新提问。':'资料已变更，关联标准问答待复核。')
 }
 function resumeChat() {
   if (personalSpace.value && managedChat.value) managedChat.value.resume()
@@ -165,6 +176,7 @@ async function checkHistory() {
 async function loadQuestions() {
   const version = ++listVersion
   listController?.abort()
+  if(personalSpace.value){questions.value=[];listLoading.value=false;listError.value='';return}
   const controller = listController = new AbortController()
   const timeout = setTimeout(() => controller.abort('timeout'), 10000)
   listLoading.value = true
@@ -473,7 +485,7 @@ onBeforeUnmount(() => {
     <button v-if="submitted && !mobile" class="btn narrow-help" type="button" @click="openSource()">来源 / 常见问题</button>
   </main>
   <main v-if="materialsOpen" id="main-content" class="app-main" :inert="menuOpen" tabindex="-1"><ImportArticle v-if="importOpen" /><UploadDocument v-else-if="uploadOpen" /><FaqWorkspace v-else-if="faqManagementOpen" :route="locationHash" @updated="faqUpdated" /><MaterialsWorkspace v-else :route="locationHash" @updated="documentUpdated" /></main>
-  <main v-else-if="portalOpen" id="main-content" class="app-main" :inert="menuOpen" tabindex="-1"><PortalWorkspace /></main>
+  <main v-else-if="portalOpen" id="main-content" class="app-main" :inert="menuOpen" tabindex="-1"><WorkspaceSubnav :route="locationHash" /><ProcessingIssues v-if="issuesOpen" :route="locationHash" /><PortalWorkspace v-else :route="locationHash" /></main>
   <div class="sr-only" role="status" aria-live="polite">{{ live }}</div>
   <div v-if="toast" class="toast" role="status">{{ toast }}</div>
 </template>

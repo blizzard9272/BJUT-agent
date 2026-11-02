@@ -26,6 +26,7 @@ class PortalError(RuntimeError):
             'entry_locator_stale_or_ambiguous', 'entry_target_not_found',
             'notice_detail_identity_unconfirmed', 'notice_detail_ambiguous',
             'notice_detail_unrecognized', 'detail_scan_limited', 'detail_title_mismatch',
+            'asset_redirect_limit', 'asset_length_unknown', 'asset_size_limit', 'asset_download_is_html',
         } else 'portal_unavailable'
         self.stage = stage if stage in {
             'identity', 'current_binding', 'page_binding', 'navigation_ready', 'category_candidates',

@@ -91,6 +91,7 @@ class SearchInput(BaseModel):
 
 
 class SearchHit(BaseModel):
+    attachment: dict | None = None
     space_id: str | None = None
     policy_revision: int | None = None
     chunk_id: int

@@ -19,6 +19,20 @@ from portal_categories import PORTAL_CATEGORIES, canonical_portal_category
 CATEGORIES = list(PORTAL_CATEGORIES)
 
 
+def sync_failure_message(code):
+    return {
+        'round_time_limit': '本轮已超时，请返回通知更新，点击“重新更新”。',
+        'round_request_limit': '本轮已达到请求上限，请返回通知更新，点击“重新更新”。',
+        'round_segment_limit': '本轮已达到分段上限，请返回通知更新，点击“重新更新”。',
+        'sync_already_running': '已有更新任务运行中。',
+        'sync_resume_required': '已有未完成任务，请点击“继续更新”。',
+        'initial_sync_required': '请先建立首次同步。',
+        'sync_checkpoint_unavailable': '原进度已不可用，请刷新通知更新页。',
+        'sync_checkpoint_changed': '任务进度已变化，请刷新后再操作。',
+        'sync_run_not_resumable': '任务状态已变化，请刷新后再操作。',
+    }.get(code, '当前更新无法继续，请刷新后重试。')
+
+
 class SyncRequest(BaseModel):
     model_config = ConfigDict(extra='forbid')
     date_from: date | None = None
@@ -78,6 +92,19 @@ class DestinationApprovalRequest(BaseModel):
     destination_id: str = Field(pattern=r'^[a-f0-9]{64}$')
 
 
+class BackfillRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    date_from: date
+    date_to: date
+
+
+class RecoveryRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
+    expected_revision: int = Field(ge=0,strict=True)
+    request_id: str = Field(pattern=r'^[a-f0-9]{32}$')
+    verify_unconfirmed: bool = Field(default=False,strict=True)
+
+
 def load_material_rows(target) -> list[dict]:
     """Read metadata for the complete personal library; never select bodies."""
     from data_domains import policy
@@ -91,6 +118,11 @@ def load_material_rows(target) -> list[dict]:
             LEFT JOIN p33_notices n ON n.document_id=d.id AND d.source_kind='web'
             ORDER BY d.id''').fetchall()
     scope = policy(target) or {}
+    from asset_store import available as assets_available
+    if assets_available(target):
+        with closing(store.connect(target)) as connection:
+            derived_ids = {row['child_document_id'] for row in connection.execute('SELECT child_document_id FROM p33_asset_versions WHERE child_document_id IS NOT NULL').fetchall()}
+        rows = [row for row in rows if row['id'] not in derived_ids]
     result = []
     for raw in rows:
         row = dict(raw)
@@ -228,7 +260,55 @@ def make_router(service, target):
             'active_sync': service.active_run(),
             **service.normal_sync_state(),
             **service.daily_update_state(),
+            'historical_job': service.daily_update_state('backfill')['job'],
         }
+
+    def processing_manager():
+        if not service.processing:
+            raise HTTPException(status_code=503,detail={'code':'processing_upgrade_required','message':'异常管理尚未完成显式升级。'})
+        return service.processing
+
+    @router.get('/processing-issues')
+    def processing_issues(group: Annotated[Literal['collection','ingestion'] | None,Query()] = None,
+                         state: Annotated[Literal['pending','resolved','manual','all'],Query()] = 'pending',
+                         q: Annotated[str,Query(max_length=200)] = '',
+                         run_id: Annotated[str | None,Query(pattern=r'^[a-f0-9]{32}$')] = None,
+                         batch: Annotated[Literal['normal','backfill'] | None,Query()] = None) -> dict:
+        return processing_manager().listing(group,state,q,run_id,batch)
+
+    @router.get('/processing-issues/{issue_id}')
+    def processing_issue(issue_id: str) -> dict:
+        try: return processing_manager().detail(issue_id)
+        except ValueError:
+            raise HTTPException(status_code=404,detail={'code':'processing_issue_unavailable','message':'异常记录不存在。'}) from None
+
+    @router.post('/processing-issues/{issue_id}/recover')
+    def recover_processing_issue(issue_id: str,request: RecoveryRequest) -> dict:
+        try:
+            return processing_manager().start_recovery(issue_id,request.expected_revision,request.request_id,request.verify_unconfirmed)
+        except ValueError as error:
+            code=str(error)
+            messages={'sync_already_running':'已有采集或恢复任务正在执行，请等待结束。',
+                'processing_issue_changed':'异常状态已变化，请刷新后重新确认。',
+                'processing_source_changed':'资料版本已变化，本次旧恢复操作已拒绝。',
+                'processing_recovery_not_allowed':'该异常需先人工核验，不能自动重试。',
+                'recovery_request_conflict':'恢复请求身份冲突。'}
+            messages['processing_verification_required']='该拦截尚未核实，须明确确认一次定向核验；不会增加目的地许可。'
+            raise HTTPException(status_code=409,detail={'code':code,'message':messages.get(code,'当前异常不能执行该恢复操作，请刷新后核对。')}) from None
+
+    @router.get('/processing-recoveries/{request_id}')
+    def processing_recovery(request_id: str) -> dict:
+        value=processing_manager().repo.request(request_id)
+        if not value:
+            raise HTTPException(status_code=404,detail={'code':'recovery_unavailable','message':'恢复回执不存在。'})
+        return value
+
+    @router.post('/sync/backfill')
+    def backfill(request: BackfillRequest) -> dict:
+        try:return service.start_backfill(request.date_from,request.date_to)
+        except (ValueError,RuntimeError) as error:
+            raise HTTPException(status_code=409,detail={'code':str(error),
+                'message':'请核对历史日期范围（不含今天，最多31天），或恢复已有未完成任务。'}) from None
 
     @router.post('/sync-gaps/{gap_id}/retry')
     def retry_sync_gap(gap_id: str) -> dict:
@@ -360,7 +440,7 @@ def make_router(service, target):
             raise HTTPException(status_code=409, detail={'code': code,
                 'message': '已有同步任务运行中。' if code == 'sync_already_running' else '请先完成首次同步。'}) from None
         except ValueError as error:
-            raise HTTPException(status_code=409, detail={'code': str(error), 'message': '请先完成首次同步。'}) from None
+            raise HTTPException(status_code=409, detail={'code': str(error), 'message': sync_failure_message(str(error))}) from None
 
     @router.post('/runs/{run_id}/resume')
     def resume_sync(run_id: str):
@@ -369,9 +449,9 @@ def make_router(service, target):
         except RuntimeError as error:
             code = str(error)
             raise HTTPException(status_code=409, detail={'code': code,
-                'message': '已有同步任务运行中。' if code == 'sync_already_running' else '该任务没有可续跑进度。'}) from None
+                'message': sync_failure_message(code)}) from None
         except ValueError as error:
-            raise HTTPException(status_code=409, detail={'code': str(error), 'message': '该任务没有可续跑进度。'}) from None
+            raise HTTPException(status_code=409, detail={'code': str(error), 'message': sync_failure_message(str(error))}) from None
 
     @router.post('/notices/import-one')
     def import_one_notice(request: SingleNoticeRequest) -> dict:

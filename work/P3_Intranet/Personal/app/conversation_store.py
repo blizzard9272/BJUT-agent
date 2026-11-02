@@ -243,7 +243,11 @@ class Conversations:
                 ORDER BY t.turn_no DESC LIMIT %s''', (tid, before, before, limit + 1)).fetchall()
         running = self.executing(tid)
         selected = rows[:limit]
+        from retrieval import history_evidence_scope
+        with history_evidence_scope():
+            items = [self.project(row, running and row['status'] == 'running' and
+                                  (row['deadline'] or 0)>time.time()) for row in reversed(selected)]
         return {'conversation': {key: meta[key] for key in ('thread_id','title','revision')},
-                'items': [self.project(row, running and row['status'] == 'running' and (row['deadline'] or 0)>time.time()) for row in reversed(selected)],
+                'items': items,
                 'next_cursor': selected[-1]['turn_no'] if len(rows)>limit else None,
                 'request_limit': MAX_REQUESTS_PER_THREAD}

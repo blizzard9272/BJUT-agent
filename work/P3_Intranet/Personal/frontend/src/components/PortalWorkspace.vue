@@ -1,14 +1,23 @@
 <script setup>
-import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
-import { approvePortalDestination, cancelPortalSync, connectPortal, discoverPortal,
-  readPortalRuns, readPortalStatus, readPortalSyncState, savePortalSettings,
-  startInitialPortalSync, startIncrementalPortalSync, resumePortalSync, verifyPortal } from '../api'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { approvePortalDestination, cancelPortalSync, connectPortal,
+  readPortalStatus, readPortalSyncState, savePortalSettings,
+  startIncrementalPortalSync, resumePortalSync, verifyPortal, startHistoricalSync, readProcessingIssues } from '../api'
+
+const props=defineProps({route:{type:String,default:'#portal'}})
+const subpage=computed(()=>props.route.split('?')[0])
+const historicalFrom=ref('2026-10-10'),historicalTo=ref('2026-10-15')
+const historicalJob=computed(()=>syncState.value?.historical_job)
+async function historicalSync(){
+  if(syncing.value||activeRun.value)return
+  syncing.value=true
+  await action(()=>startHistoricalSync(historicalFrom.value,historicalTo.value),'历史日期补采已启动；仅处理指定日期，日常增量水位保持。')
+  syncing.value=false
+}
 
 const categories = ['校发通知', '会议通知', '院部处通知', '教学通告', '公示公告', '学术海报', '学校工作信息', '院部处工作信息']
-const status = ref(null), runs = ref([])
+const status = ref(null), issues = ref(null)
 const syncState = ref(null)
-const discovery = ref([])
-const searchAvailable = ref(false), searchUsed = ref(false)
 const loading = ref(false), saving = ref(false), syncing = ref(false), error = ref(''), message = ref('')
 const form = reactive({ enabled: false, interval_minutes: 60 })
 const settingsDirty = ref(false)
@@ -21,26 +30,23 @@ const portalStateLabel = computed(() => connected.value ? '已连接'
     : portalReason.value === 'destination_unverified' || portalReason.value === 'destination_dns_changed' ? '待核验'
       : !portalReason.value || ['browser_disconnected', 'browser_closed'].includes(portalReason.value) ? '未连接' : '连接异常')
 const activeRun = computed(() => status.value?.active_sync || null)
-const latest = computed(() => status.value?.latest_run || null)
-const job = computed(() => syncState.value?.job || null)
-const coverageRows = computed(() => job.value?.categories || latest.value?.coverage?.categories || [])
+const recordsBatch = computed(() => new URLSearchParams(props.route.split('?')[1] || '').get('batch') === 'backfill' ? 'backfill' : 'normal')
+const job = computed(() => subpage.value === '#portal/runs' && recordsBatch.value === 'backfill'
+  ? historicalJob.value : syncState.value?.job || null)
+const normalRunning = computed(() => activeRun.value?.mode?.startsWith('time_') && activeRun.value.mode !== 'time_backfill')
+const updateLabel = computed(() => syncing.value ? '处理中…' : normalRunning.value ? '正在更新…'
+  : !connected.value ? status.value?.portal?.browser_open ? '检查连接' : '连接门户'
+    : job.value?.resumable ? '继续更新' : job.value?.restart_required ? '重新更新' : '更新通知')
+const updateDisabled = computed(() => loading.value || syncing.value || !!activeRun.value || !status.value
+  || (connected.value && (!syncState.value?.incremental_ready
+    || (job.value && !job.value.sweep_complete && !job.value.resumable && !job.value.restart_required))))
+const pauseText = computed(() => job.value?.restart_required
+  ? job.value.stop_reason === 'round_time_limit' ? '本轮已超时，已收录内容保留。' : '本轮已达到程序访问额度，已收录内容保留。'
+  : !connected.value ? '连接门户后可继续更新。' : job.value?.resumable ? '进度已保存，点击“继续更新”。' : '本轮未完成，请查看更新记录。')
+const coverageRows = computed(() => job.value?.categories || [])
 const completedColumns = computed(() => coverageRows.value.filter(row => row.enumeration_complete).length)
-const forwardedRequests = computed(() => Object.values(job.value?.metrics?.forwarded_by_type || {}).reduce((a,b) => a + Number(b), 0))
-const latestCoverage = computed(() => latest.value?.coverage || {})
-const proxyMetrics = computed(() => status.value?.portal?.proxy_metrics || {})
-const unreadNoticeCount = computed(() => Math.max(syncState.value?.gap_count || 0, syncState.value?.gaps?.length || 0))
-const sourcePendingCount = computed(() => syncState.value?.source_pending?.length || 0)
-const pendingCount = computed(() => unreadNoticeCount.value + sourcePendingCount.value)
-const resourceLabels = { document: '页面', script: '脚本', stylesheet: '样式', xhr: '数据请求',
-  fetch: '数据读取', image: '图片', font: '字体', media: '音视频', websocket: '长连接', other: '其他' }
-const resourceRows = computed(() => {
-  const forwarded = job.value?.metrics?.forwarded_by_type || {}
-  const omitted = job.value?.metrics?.omitted_by_type || {}
-  return [...new Set([...Object.keys(forwarded), ...Object.keys(omitted)])].map(kind => ({
-    kind, label: resourceLabels[kind] || kind, forwarded: forwarded[kind] || 0, omitted: omitted[kind] || 0,
-  }))
-})
-
+function pending(scope) { return issues.value?.items.filter(row => row.scope === scope).length ?? null }
+function selectRecords(event) { location.hash = '#portal/runs?batch=' + event.target.value }
 function showError(failure, fallback) {
   error.value = failure instanceof TypeError ? '本机服务连接失败，请确认服务仍在运行。' : (failure?.message || fallback)
 }
@@ -49,15 +55,16 @@ async function refresh({ quiet = false } = {}) {
   const version = ++refreshVersion
   if (!quiet) { loading.value = true; error.value = '' }
   try {
-    const [next, resultRuns, nextSyncState] = await Promise.all([
-      readPortalStatus(), readPortalRuns(), 
-      readPortalSyncState(),
+    const [next, nextSyncState, nextIssues] = await Promise.all([
+      readPortalStatus(),
+      subpage.value !== '#portal/settings' ? readPortalSyncState() : Promise.resolve(null),
+      subpage.value === '#portal' ? readProcessingIssues().catch(() => null) : Promise.resolve(null),
     ])
     if (!mounted || version !== refreshVersion) return
     refreshWarning.value = ''
     status.value = next
-    runs.value = Array.isArray(resultRuns) ? resultRuns : []
     syncState.value = nextSyncState
+    issues.value = nextIssues
     if (next.settings && !settingsDirty.value && !saving.value) {
       form.enabled = next.settings.enabled
       form.interval_minutes = next.settings.interval_minutes
@@ -65,7 +72,7 @@ async function refresh({ quiet = false } = {}) {
   } catch (failure) {
     refreshWarning.value = '状态暂未刷新，以下为上次保存的进度；请检查本机服务后刷新。'
     if (!quiet) showError(failure, '读取门户状态失败。')
-  } finally { if (mounted && !quiet) loading.value = false }
+  } finally { if (mounted && version === refreshVersion) loading.value = false }
 }
 async function action(work, successText) {
   error.value = ''; message.value = ''
@@ -103,16 +110,13 @@ function reasonText(reason) {
     destination_connect_failed: '当前校园地址无法连接。', navigation_timeout: '门户页面加载超时。',
     navigation_failed: '门户页面加载失败。', external_destination_blocked: '门户请求了未允许的外部地址，已阻止。',
     portal_structure_unrecognized: '门户页面已打开，但栏目结构未识别。', login_required: '请在独立 Edge 窗口完成门户登录。',
+    entry_locator_stale_or_ambiguous: '当前门户入口或列表无法唯一定位，请在连接设置核对。',
   })[reason] || '门户连接未通过，请查看状态并重试。'
 }
 function verify() {
   return action(async () => {
     const result = await verifyPortal()
     if (!result.connected) throw Object.assign(new Error(reasonText(result.reason)), { code: result.reason })
-    const discovered = await discoverPortal()
-    discovery.value = discovered.categories || []
-    searchAvailable.value = Boolean(discovered.search_form_available)
-    searchUsed.value = Boolean(discovered.search_used)
     return result
   }, '门户连接检查通过，可以更新通知。')
 }
@@ -135,44 +139,41 @@ async function saveSettings() {
   } catch (failure) { showError(failure, '保存同步设置失败。') }
   finally { saving.value = false }
 }
-async function timeSync(kind) {
+async function timeSync() {
   if (syncing.value || activeRun.value) return
   syncing.value = true; error.value = ''; message.value = ''
   try {
-    const result = kind === 'initial' ? await startInitialPortalSync() : await startIncrementalPortalSync()
-    message.value = (kind === 'initial' ? '首次七日同步' : '更新通知') + '已启动（' + result.run_id.slice(0, 8) + '）；后端将受控续跑整轮，刷新页面可继续查看。'
+    await startIncrementalPortalSync()
+    message.value = '更新已启动，离开页面后仍会继续。'
     await refresh({ quiet: true })
-  } catch (failure) { showError(failure, '时间范围同步未能启动。') }
+  } catch (failure) { showError(failure, '更新未能启动。'); await refresh({ quiet: true }) }
   finally { if (mounted) syncing.value = false }
 }
 async function resumeTimeSync(runId) {
   if (syncing.value || activeRun.value) return
   syncing.value = true; error.value = ''; message.value = ''
   try {
-    const result = await resumePortalSync(runId)
-    message.value = '已从本机保存的分页进度续跑（' + result.run_id.slice(0, 8) + '）。'
+    await resumePortalSync(runId)
+    message.value = '已从保存的进度继续。'
     await refresh({ quiet: true })
-  } catch (failure) { showError(failure, '同步进度续跑未能启动。') }
+  } catch (failure) { showError(failure, '更新未能继续。'); await refresh({ quiet: true }) }
   finally { if (mounted) syncing.value = false }
 }
+async function handleUpdate() {
+  if (updateDisabled.value) return
+  if (!connected.value) {
+    syncing.value = true
+    try { await (status.value?.portal?.browser_open ? verify() : connect()) }
+    finally { if (mounted) syncing.value = false }
+    return
+  }
+  if (job.value?.resumable) return resumeTimeSync(job.value.run_id)
+  return timeSync()
+}
 async function cancel() {
-  await action(() => cancelPortalSync(), '已请求取消当前同步。已收到内容会保留，运行记录会标注未完成。')
+  await action(() => cancelPortalSync(), '已请求取消当前同步。已收到内容会保留，更新记录会标注未完成。')
 }
-function formatTime(value) {
-  if (!value) return '未提供'
-  const time = typeof value === 'number' ? new Date(value * 1000) : new Date(value)
-  return Number.isNaN(time.valueOf()) ? '未提供' : new Intl.DateTimeFormat('zh-CN', {
-    dateStyle: 'short', timeStyle: 'short', timeZone: 'Asia/Shanghai',
-  }).format(time)
-}
-function statusLabel(value) {
-  return ({ complete: '完整', incomplete: '未完整', failed: '失败', cancelled: '已取消', running: '运行中', queued: '排队中' })[value] || '未知'
-}
-function formatDuration(value) {
-  if (value === null || value === undefined || !Number.isFinite(Number(value))) return '未提供'
-  const seconds = Math.max(0, Math.round(Number(value)))
-  return seconds < 60 ? `${seconds}秒` : `${Math.floor(seconds / 60)}分${seconds % 60 ? `${seconds % 60}秒` : ''}`
-}
+watch(() => props.route, () => { error.value = ''; message.value = ''; refresh() })
 onMounted(() => {
   refresh()
   timer = setInterval(() => refresh({ quiet: true }), 3000)
@@ -183,55 +184,50 @@ onBeforeUnmount(() => { mounted = false; clearInterval(timer) })
 <template>
   <section class="admin-content portal-workspace" aria-labelledby="portal-heading">
     <div class="page-heading row space-between">
-      <div><h1 id="portal-heading" tabindex="-1">校园门户</h1><p>更新通知，在资料管理中分类查看与查阅原文。</p></div>
-      <a class="button" href="#materials">资料管理</a>
+      <div><h1 id="portal-heading" tabindex="-1">{{ subpage==='#portal/settings'?'连接设置':subpage==='#portal/runs'?'更新记录':'通知更新' }}</h1><p>{{ subpage==='#portal/settings'?'管理门户连接与自动更新。':subpage==='#portal/runs'?'查看通知更新的日期、结果和新增篇数。':'更新八个栏目的通知，已收录内容在资料管理中查阅。' }}</p></div>
     </div>
     <p v-if="refreshWarning" class="notice error" role="alert">{{ refreshWarning }}</p>
     <p v-if="error" class="notice error" role="alert">{{ error }}</p>
     <p v-if="message" class="notice success" role="status">{{ message }}</p>
-    <section class="portal-card" aria-labelledby="daily-heading">
+    <section v-if="subpage==='#portal'" class="portal-card" aria-labelledby="daily-heading">
       <div class="portal-card-heading">
         <div>
-          <div class="daily-title"><h2 id="daily-heading">通知更新</h2><span class="badge" :class="{ neutral: !connected }">{{ portalStateLabel }}</span></div>
-          <p class="source-meta">最近更新：{{ formatTime(syncState?.last_success_at || (latestCoverage.sweep_complete ? latest?.ended_at : null)) }} · 已收录 {{ status?.portal_notices ?? 0 }} 篇</p>
+          <div class="daily-title"><h2 id="daily-heading">日常更新</h2><span class="badge" :class="{ neutral: !connected }">{{ portalStateLabel }}</span></div>
+          <p class="source-meta">上次整轮核对至 {{ syncState?.successful_watermark || '尚未建立' }} · 累计已收录 {{ status?.portal_notices ?? 0 }} 篇</p>
           <p v-if="!connected" class="connection-hint">{{ reasonText(portalReason) }}</p>
         </div>
         <div class="portal-buttons">
-          <button class="button primary" type="button" :disabled="!connected || !syncState?.incremental_ready || syncing || activeRun || (job && !job.sweep_complete)" @click="timeSync('incremental')">{{ activeRun ? '正在更新…' : '更新通知' }}</button>
-          <button v-if="activeRun" class="button danger" type="button" @click="cancel">取消更新</button>
-          <button v-if="!activeRun && (job?.resumable || (!job && latestCoverage.resumable))" class="button" type="button" :disabled="!connected || syncing" @click="resumeTimeSync(job?.run_id || latest.id)">恢复更新</button>
-          <button v-if="!connected" class="button" type="button" :disabled="loading || activeRun" @click="connect">打开独立 Edge</button>
+          <button class="button primary" type="button" :disabled="updateDisabled" @click="handleUpdate">{{ updateLabel }}</button>
+          <button v-if="normalRunning" class="button danger" type="button" @click="cancel">取消更新</button>
         </div>
       </div>
       <div v-if="job" class="coverage-box" role="status" aria-live="polite">
         <div class="update-summary">
-          <strong>{{ activeRun ? '正在更新通知' : job.sweep_complete ? '本轮更新结束' : '更新已暂停' }}</strong>
-          <span>新增 {{ job.totals.added || 0 }} · 更新 {{ job.totals.updated || 0 }} · 未变 {{ job.totals.unchanged || 0 }}</span>
+          <strong>{{ normalRunning ? '正在更新通知' : job.sweep_complete ? '本轮本次更新已结束' : job.restart_required ? '本轮已停止（未检查完）' : '检查已暂停' }}</strong>
+          <span>新入库 {{ job.totals.added || 0 }} 篇 · 内容变更 {{ job.totals.updated || 0 }} 篇</span>
         </div>
-        <template v-if="activeRun">
+        <p>本轮更新范围：{{ job.date_from }} — {{ job.date_to }}</p>
+        <template v-if="normalRunning">
           <progress :value="completedColumns" max="8" aria-label="已遍历栏目"></progress>
           <p>已处理 {{ completedColumns }}/8 个栏目 · 核对 {{ job.totals.notices_read || 0 }} 篇，离开页面后仍会继续。</p>
         </template>
-        <p v-if="!job.sweep_complete && job.stop_reason">暂停原因：{{ job.stop_reason }}。进度已保存。</p>
-        <p v-else-if="job.sweep_complete && syncState?.gap_count">仍有 {{ syncState.gap_count }} 条待核实，见下方待办。</p>
+        <p v-if="!job.sweep_complete">{{ pauseText }}</p>
+        <p v-else-if="job.sweep_complete">范围已遍历，正文与附件是否完整请查看异常记录。</p>
       </div>
+      <p v-if="activeRun && !normalRunning" class="source-meta">{{ activeRun.mode==='recovery'?'单条异常正在处理，请完成后再更新。':'历史补采正在运行，请完成后再更新。' }}</p>
+      <div class="result-links"><a href="#portal/runs?batch=normal">查看日常更新记录 →</a><template v-if="issues"><a v-if="pending('normal')" href="#portal/issues?scope=normal">{{ pending('normal') }} 项需处理 →</a><span v-else>暂无待处理问题</span></template><a v-else href="#portal/issues?scope=normal">查看异常处理 →</a></div>
     </section>
-    <details class="portal-card pending-items">
-      <summary>待处理事项<span v-if="syncState">（{{ pendingCount }}）</span></summary>
-      <p v-if="!syncState">暂未取得待办状态。</p>
-      <template v-else>
-        <template v-if="unreadNoticeCount">
-          <p>{{ unreadNoticeCount }} 条通知未能读取，失败记录已保留。</p>
-          <ul class="pending-list"><li v-for="gap in syncState.gaps || []" :key="gap.gap_id">{{ gap.category }} · {{ gap.state === 'unconfirmed_block' ? '待核实拦截' : '读取未完成' }}</li></ul>
-        </template>
-        <template v-if="sourcePendingCount">
-          <p>{{ sourcePendingCount }} 篇资料来源待核对。</p>
-          <ul class="pending-list"><li v-for="row in syncState.source_pending" :key="row.document_id"><a :href="`#materials/${row.document_id}`">ID{{ row.document_id }}：查看已存资料</a> · {{ row.category }}</li></ul>
-        </template>
-        <p v-if="!pendingCount">暂无待处理事项。</p>
-      </template>
+    <section v-if="subpage==='#portal' && historicalJob" class="portal-card historical-result">
+      <div class="update-summary"><h2>{{ historicalJob.status==='running'&&activeRun?.mode==='time_backfill'?'历史补采进行中':historicalJob.sweep_complete?'最近历史补采：范围已遍历':historicalJob.restart_required?'最近历史补采：本轮已结束':'最近历史补采：已暂停' }}</h2><span>{{ historicalJob.date_from }} — {{ historicalJob.date_to }}</span></div>
+      <p class="source-meta">新增 {{ historicalJob.totals?.added||0 }} · 更新 {{ historicalJob.totals?.updated||0 }}。正文与附件覆盖另行核对。</p>
+      <div class="result-links"><a href="#portal/runs?batch=backfill">查看补采更新记录 →</a><template v-if="issues"><a v-if="pending('backfill')" href="#portal/issues?scope=backfill">{{ pending('backfill') }} 项需处理 →</a><span v-else>暂无待处理问题</span></template><a v-else href="#portal/issues?scope=backfill">查看异常处理 →</a></div>
+      <div v-if="activeRun?.mode==='time_backfill'||historicalJob.resumable" class="portal-buttons"><button v-if="activeRun?.mode==='time_backfill'" class="button danger" @click="cancel">取消补采</button><button v-else class="button" :disabled="!connected||syncing||!!activeRun" @click="resumeTimeSync(historicalJob.run_id)">恢复这轮补采</button></div>
+    </section>
+    <details v-if="subpage==='#portal'" class="portal-card historical-sync">
+      <summary>按日期补采</summary><p class="source-meta">采集所选历史日期的八个栏目，不改变日常更新日期。</p>
+      <form class="historical-form" @submit.prevent="historicalSync"><label>开始日期<input v-model="historicalFrom" type="date" required :disabled="!!activeRun"></label><label>结束日期<input v-model="historicalTo" type="date" required :disabled="!!activeRun"></label><button class="button primary" :disabled="!connected||syncing||!!activeRun||!!(historicalJob&&!historicalJob.sweep_complete&&!historicalJob.restart_required)">补采指定日期</button></form>
     </details>
-    <details class="portal-card"><summary>门户连接与自动更新</summary>
+    <details v-if="subpage==='#portal/settings'" open class="portal-card"><summary>门户连接与自动更新</summary>
       <p>在专用 Edge 窗口登录门户后，即可更新通知。</p>
       <div class="portal-buttons">
         <button class="button" type="button" :disabled="loading || activeRun" @click="connect">打开门户登录</button>
@@ -254,70 +250,23 @@ onBeforeUnmount(() => { mounted = false; clearInterval(timer) })
         <p class="source-meta settings-hint">自动更新全部八个栏目。需保持本机服务运行、门户登录有效。</p>
       </form>
     </details>
-    <details class="portal-card diagnostics-card">
-      <summary>运行明细与诊断 <span class="diagnostics-count">{{ runs.length }} 条记录</span></summary>
-      <div class="diagnostics-content">
-        <dl v-if="job" class="metrics-grid">
-          <div><dt>请求预算</dt><dd>{{ job.totals.request_count || 0 }}<small> / {{ job.request_limit }}</small></dd><p>实际放行 {{ forwardedRequests }} 次</p></div>
-          <div><dt>本轮耗时</dt><dd>{{ formatDuration(job.elapsed_seconds) }}</dd><p>上限 {{ formatDuration(job.seconds_limit) }}</p></div>
-          <div><dt>执行分段</dt><dd>{{ job.segments }}<small> / {{ job.segment_limit }}</small></dd><p>已遍历 {{ completedColumns }}/8 个栏目</p></div>
-          <div><dt>正文核对</dt><dd>{{ job.totals.notices_read || 0 }}<small> 篇</small></dd><p>新增 {{ job.totals.added || 0 }} · 更新 {{ job.totals.updated || 0 }} · 未变 {{ job.totals.unchanged || 0 }}</p></div>
-        </dl>
-        <dl class="diagnostics-meta">
-          <div><dt>固定基线</dt><dd>{{ syncState?.baseline?.date_from || '未建立' }} 至 {{ syncState?.baseline?.date_to || '未建立' }}</dd></div>
-          <div><dt>成功水位</dt><dd>{{ syncState?.successful_watermark || '未建立' }}</dd></div>
-          <div><dt>自动更新</dt><dd>{{ status?.settings?.enabled ? '已启用' : '已关闭' }}</dd></div>
-        </dl>
-        <section class="diagnostic-notes" aria-labelledby="coverage-notes-heading">
-          <h3 id="coverage-notes-heading">覆盖与限制</h3>
-          <p v-if="syncState">正文覆盖{{ syncState.body_coverage_complete ? '无待处理缺口' : '仍不完整' }}；整轮结束不代表全部正文完整。</p>
-          <ul v-if="syncState?.gaps?.length"><li v-for="gap in syncState.gaps" :key="gap.gap_id">{{ gap.category }}：{{ gap.reason }} · {{ gap.automatic_retry ? '等待有限重试' : '已暂停自动点击，缺口保留' }}。</li></ul>
-          <p v-if="sourcePendingCount">来源待核对的资料当前列表未观测到，原资料保留，尚未确认身份。</p>
-          <p>图片内容与未读附件不计入文字覆盖；自然跨日样本与正文变化原因仍待补充。</p>
-          <p v-if="job?.reserved_requests">本段预留最多 {{ job.reserved_requests }} 个请求预算，收到回执后结算。</p>
-          <p v-if="job?.request_count_is_upper_bound">中断后无法确认的请求已按预留上限扣减 {{ job.uncertain_request_allowance }}；预算计数是上界，不是实际发送数。</p>
-        </section>
-        <div class="diagnostics-columns">
-          <section class="diagnostics-section" aria-labelledby="resources-heading">
-            <h3 id="resources-heading">资源请求</h3>
-            <table v-if="resourceRows.length" class="resource-table" aria-labelledby="resources-heading">
-              <thead><tr><th scope="col">类型</th><th scope="col">实际放行</th><th scope="col">省略传输</th></tr></thead>
-              <tbody><tr v-for="row in resourceRows" :key="row.kind"><th scope="row">{{ row.label }}</th><td>{{ row.forwarded }}</td><td>{{ row.omitted }}</td></tr></tbody>
-            </table>
-            <p v-else class="diagnostics-empty">本轮尚无资源统计。</p>
-          </section>
-          <section class="diagnostics-section" aria-labelledby="transport-heading">
-            <h3 id="transport-heading">导航与连接</h3>
-            <dl class="transport-list">
-              <div><dt>导航请求</dt><dd>{{ job?.metrics?.navigation_requests || 0 }}</dd></div>
-              <div><dt>首页导航</dt><dd>{{ job?.metrics?.homepage_navigations || 0 }}</dd></div>
-              <div><dt>列表恢复导航</dt><dd>{{ job?.metrics?.list_restore_navigations || 0 }}</dd></div>
-              <div><dt>已验证列表复用</dt><dd>{{ job?.metrics?.verified_list_reuses || 0 }}</dd></div>
-              <div><dt>代理 CONNECT</dt><dd>{{ proxyMetrics.connect_requests || 0 }}</dd></div>
-              <div><dt>已建立隧道</dt><dd>{{ proxyMetrics.tunnels_established || 0 }}</dd></div>
-              <div><dt>上游连接失败</dt><dd>{{ proxyMetrics.upstream_failures || 0 }}</dd></div>
-            </dl>
-          </section>
-        </div>
-        <section class="diagnostics-section" aria-labelledby="runs-heading">
-          <h3 id="runs-heading">最近运行记录 <span class="diagnostics-caption">{{ runs.length }} 段</span></h3>
-          <ol v-if="runs.length" class="run-list"><li v-for="run in runs" :key="run.id">
-            <div class="run-heading"><span class="run-status" :data-status="run.status">{{ statusLabel(run.status) }}</span><time :datetime="run.ended_at || run.started_at">{{ formatTime(run.ended_at || run.started_at) }}</time></div>
-            <p class="run-counts">核对 {{ run.notices_read }} 篇 · 预算 {{ run.request_count }} / {{ run.request_limit }}</p>
-            <code v-if="run.error_code || run.coverage?.error_code" class="run-error">{{ run.error_code || run.coverage?.error_code }}</code>
-          </li></ol>
-          <p v-else class="diagnostics-empty">暂无运行记录。</p>
-        </section>
-        <div class="diagnostics-footnote">
-          <p>预算包含许可范围内的浏览器资源尝试，不等于正文篇数或网络包数；实际放行与代理握手分别统计。</p>
-          <p>离开页面不停止任务；取消后可恢复。请求、时长或段数触限后停止，恢复不重置额度。</p>
-        </div>
+    <section v-if="subpage==='#portal/runs'" class="portal-card update-record">
+      <div class="portal-card-heading"><h2>{{ recordsBatch==='normal'?'最近一次日常更新':'最近一次历史补采' }}</h2><label class="records-filter">任务类型<select :value="recordsBatch" @change="selectRecords"><option value="normal">日常更新</option><option value="backfill">历史补采</option></select></label></div>
+      <p v-if="recordsBatch==='normal'" class="source-meta">累计已收录 {{ status?.portal_notices ?? 0 }} 篇 · 上次整轮核对至 {{ syncState?.successful_watermark || '尚未建立' }}</p>
+      <div v-if="job" class="coverage-box">
+        <div class="update-summary"><strong>{{ job.status==='running'&&activeRun?.id===job.run_id?'正在更新':job.sweep_complete?'本次更新已结束':'本次更新未完成' }}</strong><span>更新范围：{{ job.date_from }} — {{ job.date_to }}</span></div>
+        <p>新入库 {{ job.totals.added||0 }} 篇 · 内容变更 {{ job.totals.updated||0 }} 篇</p>
+        <p v-if="!job.sweep_complete">已入库的资料可正常查看。{{ job.restart_required?'可返回通知更新重新开始。':'可返回通知更新继续。' }}</p>
+        <p v-else>正文与附件未读到的内容单独保留在异常记录中。</p>
       </div>
-    </details>
+      <p v-else class="source-meta">暂无这类任务的汇总结果。</p>
+      <div class="result-links"><a :href="`#portal/issues?scope=${recordsBatch}`">查看异常处理 →</a></div>
+    </section>
   </section>
 </template>
 <style scoped>
 .portal-workspace { max-width:1160px; min-width:0; }
+.historical-form{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end;margin-top:18px}.historical-form label{display:grid;gap:6px;font-size:13px;color:var(--muted)}.historical-form input{min-height:44px;border:1px solid var(--border);border-radius:9px;background:#fff;padding:8px 12px}
 .portal-workspace .page-heading { flex-wrap:wrap; gap:16px; }
 .portal-card { margin:20px 0; padding:22px; border:1px solid var(--border); border-radius:16px; background:#fff; }
 .portal-card h2 { margin:0; font-size:1.15rem; }
@@ -332,8 +281,12 @@ onBeforeUnmount(() => { mounted = false; clearInterval(timer) })
 .portal-buttons .button { min-height:44px; }
 progress { display:block; width:100%; height:12px; margin:14px 0; accent-color:var(--accent); }
 summary { cursor:pointer; font-weight:700; min-height:44px; display:list-item; align-content:center; }
-.pending-list { padding-left:22px; }
-.pending-list li { margin:8px 0; overflow-wrap:anywhere; }
+.result-links { display:flex; flex-wrap:wrap; align-items:center; gap:8px 18px; margin-top:16px; font-size:.875rem; }
+.result-links a { display:inline-flex; align-items:center; min-height:44px; }
+.result-links span { color:var(--muted); }
+.historical-result .portal-buttons { margin-top:10px; }
+.records-filter { display:flex; align-items:center; gap:10px; color:var(--muted); font-size:.875rem; white-space:nowrap; }
+.records-filter select { min-height:44px; padding:8px 12px; background:#fff; border:1px solid var(--border); border-radius:8px; }
 .origin-approval { padding:14px 0; border-bottom:1px solid var(--border); }
 .origin-approval ul { display:grid; gap:8px; margin:10px 0 0; padding:0; list-style:none; }
 .origin-approval li { display:flex; align-items:center; justify-content:space-between; gap:12px; }
@@ -345,54 +298,12 @@ summary { cursor:pointer; font-weight:700; min-height:44px; display:list-item; a
 .portal-settings>button { justify-self:end; grid-column:3; min-height:44px; }
 .settings-hint { grid-column:1/-1; margin:0; }
 .coverage-box { margin-top:18px; padding:16px; border-radius:10px; background:var(--soft); }
-.diagnostics-count { display:inline-block; margin-left:8px; padding:3px 9px; border-radius:20px; background:var(--soft); color:var(--muted); font-size:.8rem; font-weight:400; vertical-align:middle; }
-.diagnostics-content { display:grid; gap:24px; margin-top:16px; min-width:0; }
-.diagnostics-content h3 { margin:0 0 12px; font-size:.95rem; }
-.metrics-grid { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:12px; margin:0; }
-.metrics-grid>div { padding:16px; border:1px solid var(--border); border-radius:12px; background:var(--soft); min-width:0; }
-.metrics-grid dt { color:var(--muted); font-size:.85rem; }
-.metrics-grid dd { margin:8px 0; font-size:1.45rem; font-weight:700; font-variant-numeric:tabular-nums; overflow-wrap:anywhere; }
-.metrics-grid dd small { font-size:.8rem; color:var(--muted); font-weight:400; }
-.metrics-grid p { margin:0; font-size:.8rem; color:var(--muted); }
-.diagnostics-meta { display:flex; flex-wrap:wrap; gap:14px 32px; margin:0; }
-.diagnostics-meta dt { font-size:.8rem; color:var(--muted); margin-bottom:5px; }
-.diagnostics-meta dd { margin:0; font-size:.875rem; overflow-wrap:anywhere; }
-.diagnostic-notes { padding:16px; border:1px solid var(--border); border-radius:12px; }
-.diagnostic-notes p,.diagnostic-notes ul { margin:8px 0 0; color:var(--muted); font-size:.85rem; line-height:1.7; }
-.diagnostic-notes ul { padding-left:20px; overflow-wrap:anywhere; }
-.diagnostics-columns { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:24px; }
-.diagnostics-section { min-width:0; }
-.resource-table { width:100%; border-collapse:collapse; font-size:.85rem; font-variant-numeric:tabular-nums; }
-.resource-table th,.resource-table td { padding:10px 12px; border-bottom:1px solid var(--border); text-align:right; }
-.resource-table th:first-child { text-align:left; }
-.resource-table thead th { background:var(--soft); color:var(--muted); font-weight:500; }
-.resource-table tbody th { font-weight:400; }
-.transport-list { margin:0; font-size:.85rem; }
-.transport-list>div { display:flex; justify-content:space-between; gap:16px; padding:10px 0; border-bottom:1px solid var(--border); }
-.transport-list dt { color:var(--muted); }
-.transport-list dd { margin:0; font-variant-numeric:tabular-nums; }
-.diagnostics-caption { margin-left:6px; color:var(--muted); font-size:.8rem; font-weight:400; }
-.run-list { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; margin:0; padding:0; list-style:none; }
-.run-list li { padding:14px 16px; border:1px solid var(--border); border-radius:10px; min-width:0; }
-.run-heading { display:flex; align-items:center; flex-wrap:wrap; justify-content:space-between; gap:8px; }
-.run-status { display:inline-block; padding:3px 9px; border-radius:6px; background:var(--soft); color:var(--ink); font-size:.8rem; }
-.run-status[data-status=complete],.run-status[data-status=running] { color:var(--accent); }
-.run-heading time { font-size:.8rem; color:var(--muted); }
-.run-counts { margin:10px 0 0; color:var(--muted); font-size:.85rem; font-variant-numeric:tabular-nums; }
-.run-error { display:block; margin-top:8px; color:var(--muted); font-size:.75rem; overflow-wrap:anywhere; }
-.diagnostics-empty { color:var(--muted); font-size:.85rem; }
-.diagnostics-footnote { padding-top:12px; border-top:1px solid var(--border); }
-.diagnostics-footnote p { margin:6px 0; color:var(--muted); font-size:.8rem; line-height:1.7; }
 @media(max-width:760px) {
+  .result-links { gap:0 14px; }.result-links>a:first-child { flex-basis:100%; }
   .portal-card { padding:16px; }
   .portal-card-heading { align-items:flex-start; flex-direction:column; }
   .portal-settings { grid-template-columns:1fr; }
   .portal-settings>button { grid-column:1; justify-self:start; }
   .origin-approval li { align-items:flex-start; flex-direction:column; }
-  .metrics-grid { grid-template-columns:repeat(2,minmax(0,1fr)); }
-  .metrics-grid>div { padding:12px; }
-  .metrics-grid dd { font-size:1.2rem; }
-  .diagnostics-columns,.run-list { grid-template-columns:1fr; }
-  .resource-table th,.resource-table td { padding:10px 8px; }
 }
 </style>

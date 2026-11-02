@@ -2,6 +2,8 @@ import MarkdownIt from 'markdown-it'
 
 const markdown = new MarkdownIt({ html: false, linkify: false, typographer: false, breaks: true })
 markdown.renderer.rules.image = () => ''
+markdown.renderer.rules.table_open = () => '<div class="markdown-table-scroll" role="region" aria-label="回答表格，可横向滚动" tabindex="0"><table>'
+markdown.renderer.rules.table_close = () => '</table></div>'
 
 const defaultLinkOpen = markdown.renderer.rules.link_open || ((tokens, index, options, environment, renderer) =>
   renderer.renderToken(tokens, index, options))

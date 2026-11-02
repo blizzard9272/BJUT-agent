@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "test": "node --test coverage-policy.test.mjs destination-policy.test.mjs proxy-protocol.test.mjs date-policy.test.mjs failure-policy.test.mjs host-resolver-policy.test.mjs category-adapter.test.mjs demonstrated-entry.test.mjs demonstrated-entry-flow.test.mjs notice-list-shape.test.mjs script-notice-entry.test.mjs notice-batch.test.mjs page-binding.test.mjs element-pagination.test.mjs category-source.test.mjs gap-policy.test.mjs"
+    "test": "node --test coverage-policy.test.mjs destination-policy.test.mjs proxy-protocol.test.mjs date-policy.test.mjs failure-policy.test.mjs host-resolver-policy.test.mjs category-adapter.test.mjs demonstrated-entry.test.mjs demonstrated-entry-flow.test.mjs notice-list-shape.test.mjs script-notice-entry.test.mjs notice-batch.test.mjs page-binding.test.mjs element-pagination.test.mjs category-source.test.mjs gap-policy.test.mjs recovery-locator.test.mjs content-assets.test.mjs"
   },
   "dependencies": {
     "playwright": "1.64.1"

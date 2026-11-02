@@ -181,6 +181,11 @@ test('a failed detail navigation still rejects and reports normal click without 
     assert.equal(error.diagnostics.normal_click_performed, true);
     assert.equal(error.diagnostics.navigation_failed, true);
     assert.equal(error.diagnostics.blocked_request_delta, 1);
+    assert.equal(error.diagnostics.navigation_evidence.length, 1);
+    assert.equal(error.diagnostics.navigation_evidence[0].owner_matched, true);
+    assert.equal(error.diagnostics.navigation_evidence[0].approved, false);
+    assert.match(error.diagnostics.navigation_evidence[0].url_sha256, /^[a-f0-9]{64}$/);
+    assert.equal(JSON.stringify(error.diagnostics).includes('denied.invalid'), false);
     assert.equal(JSON.stringify(error.diagnostics).includes(title), false);
     return true;
   });

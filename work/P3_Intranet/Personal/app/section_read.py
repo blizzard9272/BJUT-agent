@@ -306,6 +306,11 @@ def validate_read(read: dict, target) -> None:
     if (not document or not evidence_allowed(target, document)
             or not validate_snapshot(read, document)):
         raise ModelError('sources_changed')
+    try:
+        from asset_store import validate_child
+        validate_child(target, read['document_id'])
+    except ValueError:
+        raise ModelError('sources_changed') from None
     if read.get('page_number') is not None:
         from pdf_documents import document_pages
         page = next((p for p in document_pages(document) or [] if p['page_number'] == read['page_number']), None)

@@ -27,6 +27,8 @@ import { selectUniqueBoundPage } from './page-binding.mjs';
 import { clickElementNext, canReuseBoundList } from './element-pagination.mjs';
 import { waitForUniqueCategorySource } from './category-source.mjs';
 import { deferredEntryDecision } from './gap-policy.mjs';
+import { scanContentAssets, boundedAssetDownload } from './content-assets.mjs';
+import { locateMovedNotice, matchRelocatedNotice } from './recovery-locator.mjs';
 
 const PORTAL_URL = 'https://my.bjut.edu.cn/page/site/index';
 const API_PORT = Number(process.env.P33_COLLECTOR_PORT || 18106);
@@ -58,6 +60,7 @@ const noticeLinks = new Map();
 const noticeMetadata = new Map();
 const noticeListCursors = new Map();
 const scriptNoticeEntries = new Map();
+const requestDecisions = new WeakMap();
 let context = null;
 let page = null;
 let pageSelectionPending = true;
@@ -279,6 +282,17 @@ function campusInitiatedRequest(request) {
 }
 
 async function installRoutes(ctx) {
+  const deny = async (route, reason) => {
+    const request = route.request();
+    let policySha = null;
+    try { policySha = crypto.createHash('sha256').update(await fs.readFile(ALLOW_FILE)).digest('hex'); } catch {}
+    const inspected = inspectUrl(request.url());
+    requestDecisions.set(request, {decision:'deny',reason,policy_sha256:policySha,
+      destination_sha256:crypto.createHash('sha256').update(request.url()).digest('hex'),
+      destination_kind:inspected && !isCampusHost(inspected.host) ? 'external' : 'other',
+      destination_label:inspected?.host==='mp.weixin.qq.com'?'微信公众号':null});
+    return route.abort('blockedbyclient');
+  };
   await ctx.route('**/*', async route => {
     const request = route.request();
     const inspected = inspectUrl(request.url());
@@ -287,7 +301,8 @@ async function installRoutes(ctx) {
       blockedCount++;
       recordFailure(inspected?.protocol !== 'https' || inspected?.port !== 443
         ? 'destination_scope_denied' : 'external_destination_blocked', request.url());
-      return route.abort('blockedbyclient');
+      return deny(route, inspected?.protocol !== 'https' || inspected?.port !== 443
+        ? 'destination_scope_denied' : 'external_destination_blocked');
     }
     const destination = await destinationForUrl(parsed);
     if (!destination.approved) {
@@ -297,7 +312,7 @@ async function installRoutes(ctx) {
         recordFailure('external_destination_blocked', request.url());
       }
       blockedCount++;
-      return route.abort('blockedbyclient');
+      return deny(route, !isCampusHost(parsed.host) ? 'external_destination_blocked' : destination.reason);
     }
     if (currentBudget) {
       if (currentBudget.cancelled) return route.abort('blockedbyclient');
@@ -815,8 +830,15 @@ async function restoreListPage(binding, listUrl, pageNumber) {
     if (moved.error) return moved;
     data = moved.data;
   }
-  return data.currentPage === pageNumber && data.rows.length
-    ? { data } : { error: 'resume_cursor_invalid' };
+  if (data.currentPage !== pageNumber || !data.rows.length) return { error: 'resume_cursor_invalid' };
+  // A restore can go backwards via navigation as well as forwards via Next.
+  // Keep the verified binding current in both cases; otherwise status falls
+  // back to scanning a homepage that is no longer open and reports a timeout.
+  if (verifiedListBinding?.frame === binding.frame && verifiedListBinding.url === binding.frame.url()) {
+    verifiedListBinding.currentPage = data.currentPage;
+    verifiedListBinding.signature = listSignature(data);
+  }
+  return { data };
 }
 
 async function inspectListScroll(binding, initialCount) {
@@ -1181,7 +1203,26 @@ async function listCategory(name, options) {
       const matches = data.rows.map((row,index) => ({index,
         digest:crypto.createHash('sha256').update(row.title).digest('hex')}))
         .filter(row=>row.digest===options.resumeCursor.entry_title_sha256);
-      if(matches.length!==1) { complete=false;reason='retry_entry_moved';continuation=options.resumeCursor;break; }
+      if(matches.length!==1) {
+        if (matches.length > 1 || !options.retryOnly) {
+          complete=false;reason=matches.length>1?'gap_identity_ambiguous':'retry_entry_moved';continuation=options.resumeCursor;break;
+        }
+        const binding = {page:p,frame:listFrame};
+        const relocated = await locateMovedNotice({titleHash:options.resumeCursor.entry_title_sha256,
+          dateFrom:options.dateFrom,dateTo:options.dateTo,
+          first:()=>restoreListPage(binding,options.resumeCursor.url,1),
+          next:number=>moveElementNext(binding,number),
+          stopped:()=>currentBudget?.exceeded||currentBudget?.cancelled||Date.now()>=currentBudget?.deadlineAt});
+        if(relocated.error) {complete=false;reason=relocated.error;continuation=options.resumeCursor;break;}
+        const restored=await restoreListPage(binding,options.resumeCursor.url,relocated.match.page);
+        const offset=restored.error?null:matchRelocatedNotice(restored.data,relocated.match,options.resumeCursor.entry_title_sha256);
+        if(offset===null) {complete=false;reason=restored.error||'retry_entry_moved';continuation=options.resumeCursor;break;}
+        // Re-enter the regular row selection with freshly checked descriptors.
+        currentData=restored.data;
+        rowOffset=offset;
+        pages--;
+        continue;
+      }
       startOffset=matches[0].index;
     }
     if (startOffset > data.rows.length) { complete = false; reason = 'resume_cursor_invalid'; break; }
@@ -1238,6 +1279,13 @@ async function listCategory(name, options) {
       noticeMetadata.set(id, entry); items.set(id, entry);
       noticeListCursors.set(id, {...pageCursor(rowIndex),
         entry_title_sha256:crypto.createHash('sha256').update(row.title).digest('hex')});
+      // A targeted reread is bound again to the stored source fingerprint in
+      // Python. Stop after locating its normal-click descriptor instead of
+      // enumerating unrelated pages before opening the selected notice.
+      if (options.stopTitle && row.title.replace(/\s+/g, ' ').trim() === options.stopTitle) {
+        next = null; nextDom = null; totalPages = null;
+        break pageLoop;
+      }
       if (items.size >= options.itemLimit && rowIndex + 1 < data.rows.length) {
         continuation = pageCursor(rowIndex + 1);
         complete = false; reason = 'item_limit'; break;
@@ -1297,7 +1345,7 @@ async function readScriptEntry(id, { requireIdentity = true, keepDetailOpen = fa
     authorize: async raw => {
       const parsed = safeUrl(raw);
       return parsed ? destinationForUrl(parsed) : { approved: false, reason: 'destination_scope_denied' };
-    }, blocked: () => blockedCount }); }
+    }, blocked: () => blockedCount, decisionForRequest:request=>requestDecisions.get(request)||null }); }
   finally { if (pageFrameBound(entry.binding)) page = entry.binding.page; }
   const stable = await noticeDetailSource({ initialUrl: entry.listUrl, finalUrl: result.finalUrl,
     canonical: result.data.canonical,
@@ -1306,6 +1354,9 @@ async function readScriptEntry(id, { requireIdentity = true, keepDetailOpen = fa
   // detail URL or merge multiple modal notices into that URL in PostgreSQL.
   if (requireIdentity && !stable) throw Object.assign(new Error('identity'), { code: 'notice_detail_identity_unconfirmed' });
   if (stable) noticeLinks.set(id, stable);
+  const inventory = await result.frame.evaluate(scanContentAssets, { expectedTitle: noticeMetadata.get(id)?.title || result.data.title, referenceBody: result.data.body });
+  result.data.content_assets = inventory.items;
+  result.data.content_assets_complete = inventory.complete;
   if (!keepDetailOpen) {
     if (result.popup) await result.page.close();
     else if (result.finalUrl !== entry.listUrl) {
@@ -1350,12 +1401,16 @@ async function readNotice(id) {
       .filter(x => x.text && x.text.length <= 250);
     const dateRows = labeled.map(x => `${x.text} ${x.datetime}`).join('\n').slice(0, 30000);
     const datetimeValues = labeled.map(x => x.datetime).filter(Boolean);
-    const attachments = [...chosen.querySelectorAll('a[href]')].map(a => a.href).filter(h => /\.pdf(?:$|[?#])/i.test(h)).slice(0, 3);
+    const attachments = [...chosen.querySelectorAll('a[href]')].map(a => a.href).filter(h => /\.pdf(?:$|[?#])/i.test(h));
     return { title, body, department: deptMatch?.[1]?.trim() || null,
       date_rows: `${dateRows}\n${datetimeValues.slice(0, 20).join('\n')}`, attachments,
       looksLogin: !!document.querySelector('input[type="password"]') };
   }, NOTICE_LIMIT);
-  if (data.looksLogin || data.body.length > NOTICE_LIMIT || data.body.length < 80) throw Object.assign(new Error('unavailable'), { code: 'notice_structure_unrecognized' });
+  if (!scripted) {
+    const inventory = await p.evaluate(scanContentAssets, { expectedTitle: noticeMetadata.get(id)?.title || data.title, referenceBody: data.body });
+    data.content_assets = inventory.items; data.content_assets_complete = inventory.complete;
+  }
+  if (data.looksLogin || data.body.length > NOTICE_LIMIT || (data.body.length < 80 && !data.content_assets?.length)) throw Object.assign(new Error('unavailable'), { code: 'notice_structure_unrecognized' });
   const metadata = noticeMetadata.get(id) || {};
   const dates = extractPublicationDates(data.date_rows);
   const attachments = [];
@@ -1373,7 +1428,8 @@ async function readNotice(id) {
     list_published_at: metadata.list_published_at || null,
     first_published_at: dates.first_published_at, latest_published_at: dates.latest_published_at,
     first_published_at_raw: dates.first_published_at_raw, latest_published_at_raw: dates.latest_published_at_raw,
-    attachments: attachments.slice(0, 3), rejected_attachments: rejectedAttachments,
+    attachments, rejected_attachments: rejectedAttachments,
+    content_assets: data.content_assets || [], content_assets_complete: data.content_assets_complete === true,
     inline_images_not_read: inlineImages,
     entry_title_sha256:crypto.createHash('sha256').update(metadata.title||data.title).digest('hex') };
 }
@@ -1524,6 +1580,41 @@ async function diagnoseTimeSyncEntry(category = '校发通知') {
 }
 
 async function dispatch(action, body = {}) {
+  if (action === 'asset-check') {
+    const parsed = safeUrl(String(body.url || ''));
+    if (!parsed) return { approved: false, reason: 'destination_scope_denied', destination: null };
+    const decision = await resolveDestination(parsed.host, parsed.protocol, parsed.port, { allowUnapproved: true });
+    return { approved: decision.approved === true, reason: decision.reason || null, destination: decision.candidate || null };
+  }
+  if (action === 'download-asset') {
+    if (!context) return { error: 'browser_disconnected' };
+    const parsed = safeUrl(String(body.url || ''));
+    if (!parsed) return { error: 'destination_scope_denied' };
+    return withBudget({ requestLimit: 20, delayMs: 1000, deadlineAt: Date.now() + 60000 }, async () => {
+      return boundedAssetDownload({ context, url: parsed.u.href,
+        authorize: async raw => { const safe = safeUrl(raw); return safe ? destinationForUrl(safe) : { approved: false }; },
+        charge: async () => {
+          if (currentBudget.cancelled || Date.now() >= currentBudget.deadlineAt) throw Object.assign(new Error('cancelled'), { code: 'cancelled' });
+          if (++currentBudget.requests > currentBudget.limit) throw Object.assign(new Error('limit'), { code: 'request_limit' });
+          await new Promise(resolve => setTimeout(resolve, currentBudget.delayMs));
+        }
+      });
+    });
+  }
+  if (action === 'asset-discover') {
+    const category = canonicalCategory(body.category), title = String(body.title || '').trim();
+    if (!category || !title || title.length > 300) return { error: 'notice_structure_unrecognized' };
+    const day = /^20\d{2}-\d{2}-\d{2}$/.test(body.date || '') ? body.date : null;
+    return withBudget({ requestLimit: 200, delayMs: 1000, trimAssets: true, deadlineAt: Date.now() + 120000 }, async () => {
+      await categoryDiscovery();
+      const listed = await listCategory(category, { pageLimit: 20, itemLimit: 1000, requestLimit: 200,
+        dateFrom: day, dateTo: day, keyword: null, stopTitle: title.replace(/\s+/g, ' ').trim() });
+      const matches = listed.items.filter(item => item.title.replace(/\s+/g, ' ').trim() === title.replace(/\s+/g, ' ').trim());
+      if (matches.length !== 1) return { error: 'entry_locator_stale_or_ambiguous' };
+      const notice = await readNotice(matches[0].id);
+      return { notice, complete: notice.content_assets_complete === true };
+    });
+  }
   if (action === 'connect') {
     try { await launch(); }
     catch (error) { lastFailure = browserLaunchDiagnostic(error); return { connected: false, login_required: false, error: 'browser_launch_failed', reason: lastFailure, browser_open: false }; }
@@ -1927,14 +2018,19 @@ async function dispatch(action, body = {}) {
             notices.push(notice); continue;
           }
           const attachments = [];
+          notice.attachment_failure_links = [];
           if (notice.inline_images_not_read) failures.push({id:item.id,reason:'attachment_inline_images_not_read'});
           if (notice.rejected_attachments) failures.push({ id: item.id, reason: 'attachment_destination_blocked' });
-          for (const attachmentUrl of notice.attachments || []) {
+          for (const [attachmentIndex, attachmentUrl] of (notice.attachments || []).entries()) {
             if (currentBudget.pdfCount >= 10 || currentBudget.pdfBytes >= 16 * 1024 * 1024) {
+              for (const [remainingIndex, remainingUrl] of (notice.attachments || []).entries()) {
+                if (remainingIndex >= attachmentIndex) notice.attachment_failure_links.push({url:remainingUrl,index:remainingIndex,reason:'attachment_limit'});
+              }
               failures.push({ id: item.id, reason: 'attachment_limit' }); break;
             }
-            try { attachments.push(await downloadPdfWithinBudget(attachmentUrl)); }
-            catch (error) { failures.push({ id: item.id, reason: 'attachment_read_failed',
+            try { attachments.push({...await downloadPdfWithinBudget(attachmentUrl),source_index:attachmentIndex}); }
+            catch (error) { notice.attachment_failure_links.push({url:attachmentUrl,index:attachmentIndex,reason:'attachment_read_failed'});
+              failures.push({ id: item.id, reason: 'attachment_read_failed',
               cause:/^[a-z_]{3,80}$/.test(error.code||'')?error.code:'attachment_error' }); }
           }
           notice.attachments = attachments;
@@ -1951,7 +2047,14 @@ async function dispatch(action, body = {}) {
           notices.push(notice);
         }
         catch (error) {
-          failures.push({ id: item.id, reason: error.code || 'read_failed' });
+          const titleHash=crypto.createHash('sha256').update(item.title).digest('hex');
+          const denied=(error.diagnostics?.navigation_evidence||[]).filter(row=>row.owner_matched
+            && row.failure_code==='unverified_destination_blocked' && row.route_decision?.decision==='deny'
+            && row.route_decision.destination_sha256===row.url_sha256
+            && /^[a-f0-9]{64}$/.test(row.route_decision.policy_sha256||''));
+          const restriction=denied.length===1?{...denied[0].route_decision,entry_title_sha256:titleHash}:null;
+          failures.push({ id: item.id, title:item.title, reason: restriction?.reason || error.code || 'read_failed',
+            ...(restriction?{restriction_evidence:restriction}:{}) });
           if (error.diagnostics) {
             const evidence = error.diagnostics.detail_evidence || {};
             try { appendFileSync(path.join(PRIVATE_DIR,'body-failures-sanitized.jsonl'), JSON.stringify({
@@ -1976,6 +2079,8 @@ async function dispatch(action, body = {}) {
               semantic_article_count:Number(evidence.semantic_article_count)||0,
               title_ancestors:evidence.title_ancestors||[]
               ,popup_states:error.diagnostics.popup_states||[]
+              ,entry_title_sha256:crypto.createHash('sha256').update(item.title).digest('hex')
+              ,navigation_evidence:error.diagnostics.navigation_evidence||[]
               ,normal_click_performed:error.diagnostics.normal_click_performed===true,
               navigation_failed:error.diagnostics.navigation_failed===true,
               popup_count:Number(error.diagnostics.popup_count)||0,
@@ -2115,7 +2220,7 @@ async function downloadResponse(response, requestedUrl) {
   if (bytes.length > 5 * 1024 * 1024 || bytes.length < 5 || bytes.subarray(0, 4).toString('ascii') !== '%PDF')
     throw Object.assign(new Error('unavailable'), { code: 'notice_structure_unrecognized' });
   if (currentBudget) { currentBudget.pdfBytes += bytes.length; currentBudget.pdfCount += 1; }
-  return { url: final.u.href, filename: path.basename(final.u.pathname).slice(0, 180) || 'portal.pdf',
+  return { url: final.u.href, source_url: String(url), filename: path.basename(final.u.pathname).slice(0, 180) || 'portal.pdf',
     bytes: bytes.toString('base64'), size: bytes.length };
 }
 
@@ -2144,7 +2249,11 @@ const api = http.createServer(async (req, res) => {
       'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff'
     }).end(bytes);
   } catch (error) {
-    const code = ['entry_locator_stale_or_ambiguous','entry_target_not_found','notice_detail_identity_unconfirmed',
+    // Record code locations only. Never emit request URLs, page text, cookies,
+    // or Playwright's error message (which can contain private locators).
+    if (!error?.code) recordFatal(error, 'api_operation');
+    const code = ['asset_redirect_limit','asset_length_unknown','asset_size_limit','asset_download_is_html',
+      'entry_locator_stale_or_ambiguous','entry_target_not_found','notice_detail_identity_unconfirmed',
       'notice_detail_ambiguous','notice_detail_unrecognized','detail_scan_limited','detail_title_mismatch',
       'login_required','portal_unavailable','portal_access_not_confirmed','portal_structure_unrecognized',
       'notice_structure_unrecognized','notice_not_in_current_results','collector_busy','unverified_destination_blocked',

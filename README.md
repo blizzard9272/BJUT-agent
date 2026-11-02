@@ -29,6 +29,7 @@ Vue 3 / Vite、FastAPI、PostgreSQL / pgvector、BM25、LangGraph / LangChain、
 - [V0.1.0范围、验证与已知限制](docs/releases/v0.1.0.md)
 - [版本管理与源码归档](docs/VERSION_CONTROL.md)
 - [更新记录](CHANGELOG.md)
+- [个人通知附件、表格和图片入库](docs/maintenance/p33-assets.md)及[解析环境安装](docs/maintenance/p33-assets-setup.md)
 
 ## 版本与数据边界
 

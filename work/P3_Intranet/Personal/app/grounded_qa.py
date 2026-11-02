@@ -165,8 +165,9 @@ def select_sections(body, query):
     overview = intent(query) == 'overview'
     if len(body) <= MAX_SECTION_CHARS:
         return [(body, 'whole_document', True)]
+    positioned=bool(re.match(r'^## b\d{4} · ',body))
     starts = [0] + [m.start() for m in re.finditer(
-        r'(?m)^[ \t]*(?:第[^\n]{1,14}[章节]|[一二三四五六七八九十]+[、．.])[^\n]*', body) if m.start()]
+        r'(?m)^[ \t]*(?:## b\d{4} · |第[^\n]{1,14}[章节]|[一二三四五六七八九十]+[、．.])[^\n]*', body) if m.start()]
     starts = sorted(set(starts)) + [len(body)]
     sections = [body[a:b] for a,b in zip(starts, starts[1:]) if body[a:b].strip()]
     if len(sections) == 1 and not overview:
@@ -204,6 +205,13 @@ def select_sections(body, query):
         chosen.append((index,text)); size+=len(text)
         # Read all related dependencies that fit, rather than arbitrarily
         # stopping after two sections (e.g. dropping a separate date section).
+    if not chosen and positioned:
+        # Attachment filenames often do not repeat inside their contents. Read
+        # complete positioned blocks within the existing bound, not zero text.
+        for index,text in enumerate(sections):
+            if size+len(text)<=MAX_SECTION_CHARS:
+                chosen.append((index,text));size+=len(text)
+        return [(text,'bounded_attachment_blocks',False) for _,text in chosen]
     return [(text, 'complete_related_sections', False) for _,text in sorted(chosen)]
 
 
@@ -214,6 +222,21 @@ def search_and_read(query, target, rewritten_query=None, *, use_vectors=False, d
     import section_read
     _, documents, rows, _ = load_snapshot(target)
     allowed = {k:v for k,v in documents.items() if evidence_allowed(target,v)}
+    from asset_store import filter_documents, related_ids, requested_ids
+    allowed = filter_documents(target, allowed)
+    rows = [row for row in rows if row['document_id'] in allowed]
+    if not document_ids:
+        requested=requested_ids(target,query)
+        if requested and len(requested)<=MAX_DOCUMENTS:
+            document_ids=requested
+    if document_ids:
+        original_ids = list(document_ids)
+        related = related_ids(target, original_ids)
+        # Keep the existing reading bound while bringing a focused notice's attachments into scope.
+        candidates = [did for did in related if did in allowed and did not in original_ids]
+        query_terms = set(query)
+        candidates.sort(key=lambda did: len(query_terms & set(allowed[did].get('body',''))), reverse=True)
+        document_ids = (original_ids + candidates)[:MAX_DOCUMENTS]
     dense=None;vector_meta={}
     focused = document_ids is not None and bool(document_ids)
     excluded = set()
@@ -228,7 +251,14 @@ def search_and_read(query, target, rewritten_query=None, *, use_vectors=False, d
             raise ModelError('sources_changed')
         selected = []
         outside_year_scope = []
-        requested_years = set(query_analysis.analyze_query(re.sub(r'《[^》]*》', '', query))['explicit_years'])
+        date_query=re.sub(r'《[^》]*》', '', query)
+        # A year in an explicitly selected filename identifies the source. It
+        # does not exclude older policies or historical dates inside that file.
+        from asset_store import child_version
+        for did in document_ids:
+            version=child_version(target,did)
+            if version:date_query=date_query.replace(version['asset_name'],'')
+        requested_years = set(query_analysis.analyze_query(date_query)['explicit_years'])
         for did in document_ids:
             row = next((r for r in rows if r['document_id'] == did), None)
             if row is None: raise ModelError('sources_changed')
@@ -245,7 +275,12 @@ def search_and_read(query, target, rewritten_query=None, *, use_vectors=False, d
                     'collection_complete':False}
     elif use_vectors:
         from hybrid_search import dense_candidates
-        dense,vector_meta=dense_candidates(query,target,allowed,[r for r in rows if r['document_id'] in allowed])
+        from llm_client import ModelError
+        try:
+            dense,vector_meta=dense_candidates(query,target,allowed,[r for r in rows if r['document_id'] in allowed])
+        except ModelError as error:
+            if error.code not in {'local_retrieval_uncertain','local_retrieval_unavailable','local_model_busy','local_retrieval_index_invalid'}:raise
+            vector_meta={'embedding_status':'degraded','embedding_error':error.code}
     if not focused:
         selected, metadata = rank_documents(query, allowed, rows,dense=dense)
     # One fallback may reuse the native plan, without discarding topic anchors.
@@ -257,8 +292,10 @@ def search_and_read(query, target, rewritten_query=None, *, use_vectors=False, d
             metadata['fallback_query']=rewritten_query
             metadata['query_conditions']=query_analysis.analyze_query(query)
     if use_vectors and not focused:
-        metadata.update(vector_meta,mode='hybrid_document',fusion='rrf_document_k60',
-                        dense_min_score=DENSE_MIN_SCORE,reranker=None,embedding_status='ready')
+        metadata.update(vector_meta,mode='hybrid_document' if dense is not None else 'bm25_document',
+                        fusion='rrf_document_k60' if dense is not None else None,
+                        dense_min_score=DENSE_MIN_SCORE,reranker=None,
+                        embedding_status='ready' if dense is not None else 'degraded')
     metadata['excluded_document_ids'] = sorted(excluded)
     local, reads, total = {}, {}, 0
     for _, _, score, document, row in selected:
@@ -270,6 +307,7 @@ def search_and_read(query, target, rewritten_query=None, *, use_vectors=False, d
         document_chars=0
         for scope,page in scopes:
             for excerpt, strategy, whole in select_sections(scope, query):
+                if strategy=='bounded_attachment_blocks':metadata['bounded']=True
                 if total+len(excerpt)>MAX_TOTAL_CHARS or document_chars+len(excerpt)>MAX_SECTION_CHARS:
                     metadata['bounded']=True; continue
                 page_row = next((r for r in rows if r['document_id']==document['id'] and r.get('page_number')==page), None)
@@ -288,8 +326,8 @@ def search_and_read(query, target, rewritten_query=None, *, use_vectors=False, d
     return {'local':local, 'expanded_reads':reads, 'retrieval_pipeline':[metadata],
         'query_conditions':query_analysis.analyze_query(query),
         'searched_local_queries':[query], 'output':{'status':'ok' if reads else 'no_results',
-        'retrieval_mode':'conversation_focus' if focused else 'hybrid' if use_vectors else 'bm25',
-        'embedding_status':'not_used' if focused else 'ready' if use_vectors else 'not_used','pipeline':[metadata],
+        'retrieval_mode':'conversation_focus' if focused else 'hybrid' if dense is not None else 'bm25',
+        'embedding_status':'not_used' if focused else metadata.get('embedding_status','not_used'),'pipeline':[metadata],
         'complete_read':{'documents':len(metadata['read_documents']), 'segments':len(reads), 'characters':total,
                          'collection_complete':False}}}
 
@@ -503,6 +541,12 @@ def remove_unverified_gaps(group, answer):
     return answer,removed
 
 
+def presentation_warnings(query,answer):
+    if not re.search(r'表格',query):return []
+    text='\n'.join(p.get('text','') for p in answer.get('paragraphs',[]))
+    return [] if re.search(r'(?m)^\s*\|?\s*:?-{3,}:?\s*\|\s*:?-{3,}:?(?:\s*\|[^\n]*)?\s*$',text) else ['用户明确要求表格：请在paragraphs.text中输出Markdown表格，包含表头、分隔行和有原文依据的数据行。']
+
+
 def generate(workflow, state, format_prompt):
     """Generate from original text, then review against that same original text.
 
@@ -533,7 +577,7 @@ def generate(workflow, state, format_prompt):
             continue
         dates=query_analysis.date_evidence('\n\n'.join(r['excerpt'] for r in group),group[0]['title'],as_of=date.fromisoformat(frame['as_of']),published_at=group[0].get('published_at'))
         def warnings(value):
-            return (fact_warnings(group,value,comprehensive)+temporal_warnings(temporal_frame,dates,value)
+            return (presentation_warnings(state['query'],value)+fact_warnings(group,value,comprehensive)+temporal_warnings(temporal_frame,dates,value)
                     +query_analysis.phase_range_warnings(dates,value.get('paragraphs',[]))
                     +query_analysis.date_certainty_warnings(group,value.get('paragraphs',[]))
                     +query_analysis.answer_integrity_warnings(group,value.get('paragraphs',[])))
@@ -547,10 +591,13 @@ def generate(workflow, state, format_prompt):
         time_rule=('按query_conditions.as_of核对原文日期和资格。区分正在报名、即将报名、已截止和仅给出截止日期，不能把未来报名说成现已开放。用户明确只问正在报名时，不能把即将报名当作符合项；否则即将报名可作为可准备/可关注事项介绍。能够介绍已知资格、日程和步骤时，不必因开放状态有待确认而丢弃这些信息。日期提取只作辅助，原文仍是依据；发布时间不能代替报名或活动日期，原文明确即日起才可将发布日作为起点。' if frame['relative_time'] or task['actionable'] else '')
         request=[{'role':'system','content':format_prompt+time_rule+'本次仅根据这一份原文回答，不引入其他资料的缺失判断。不要在text中写资料未说明、未提及其他事项等缺失结论；需要的具体缺项仅放unknowns。不自行给发布单位添加主办、协办等原文没有的职责。'},
                  {'role':'user','content':json.dumps(payload, ensure_ascii=False,separators=(',',':'))}]
+        style_rule='用户要求表格：paragraphs.text必须用Markdown表格列出所问字段及原文值，必须包含表头和例如“| --- | --- |”分隔行；保留citations。' if '表格' in state['query'] else ''
+        style_rule+='内部b0001等块标识不作为答案正文；用原文页码或工作表位置说明来源。'
+        request[0]['content']+=style_rule
         draft = workflow.model(state,'format:document:'+str(index),request,'none',json_mode=True,tools_enabled=False)
         state['format_calls']+=1
         payload['draft'],pruned=prune_invented_roles(group,_parse_json(draft.content))
-        request[0]['content']=format_prompt+REVIEW+time_rule
+        request[0]['content']=format_prompt+REVIEW+time_rule+style_rule
         request[0]['content']+='另输出assessment：relevant表示原文是否直接回答所问事项（顺带提及不算）；supported表示输出每一事实均有原文支持；essential_coverage表示与当前task相关的已有重要事实已概括，不要求补充原文没有的内容。scope为complete（本题已充分回答）、partial（已有可独立使用的答案，只缺部分所问字段）、none（没有可回答的事实）；evidence_sufficient表示能否充分回答全部所问字段。partial时必须保留有依据的paragraphs，并将具体未确认字段放unknowns，不能因一个未知字段丢弃其余已知事实。issues列未解决的问题。recommend/list不要按完整概览要求重复全部日程。无关原文返回空paragraphs，不编写相关性解释作为回答。'
         request[0]['content']+='检查输出结尾是否完整，尤其是不超过/至少/须提交之后的条件。保留本次实际写出的日期的拟定或暂定口径，不把计划说成最终确定。'
         request[1]['content']=json.dumps(payload,ensure_ascii=False,separators=(',',':'))
@@ -588,7 +635,7 @@ def generate(workflow, state, format_prompt):
                       assessment['supported'] and assessment['essential_coverage'] and not missing)
         fallback=False
         rejected_warnings=list(missing)
-        if not accepted and not task['complete_requested']:
+        if not accepted and not task['complete_requested'] and not presentation_warnings(state['query'],value):
             facts=answer_task.source_quotes(group,task)
             if facts:
                 # A source quotation is a new, directly checked answer, not a

@@ -1,6 +1,8 @@
 <script setup>
 import { computed } from 'vue'
 import MarkdownContent from './MarkdownContent.vue'
+import AnswerAssetImages from './AnswerAssetImages.vue'
+import UnreadAttachments from './UnreadAttachments.vue'
 import { buildAnswerPresentation } from '../answerPresentation'
 const props = defineProps({ question: String, answer: Object, retrieval: Object, generated: Object, mode: String, loading: Boolean, error: String, checking: Boolean, retryable: { type: Boolean, default: true } })
 const presentation = computed(() => buildAnswerPresentation(props.generated))
@@ -39,10 +41,12 @@ defineEmits(['source', 'focus', 'copy', 'retry'])
             <p v-if="paragraph.subjectTitle" class="generated-subject-title"><strong>{{ paragraph.subjectTitle }}</strong></p>
             <p v-for="context in paragraph.scope_contexts" :key="context" class="source-meta">本段所属上文（原文）：{{ context }}</p>
             <MarkdownContent :content="paragraph.text" />
+            <AnswerAssetImages :sources="generated.sources" :source-ids="paragraph.source_ids" />
             <div class="paragraph-citations" aria-label="本段来源">
               <button v-for="id in paragraph.source_ids" :key="id" type="button" class="citation" :aria-label="`查看回答来源${id}`" :aria-busy="checking" @click="$emit('source', generated.sources.findIndex(source => source.citation_id === id))">[{{ id }}]</button>
             </div>
           </section>
+          <UnreadAttachments :sources="generated.sources" />
           <section v-if="generated.unknowns.length" class="answer-unknowns" aria-label="本轮资料范围与待确认事项">
             <p class="answer-unknowns-title">本轮资料范围与待确认事项：</p>
             <ul><li v-for="(unknown, index) in generated.unknowns" :key="index">{{ unknown }}</li></ul>

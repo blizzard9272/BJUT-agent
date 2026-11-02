@@ -1,11 +1,12 @@
 import { validateAgentAnswer } from './api'
 
-export async function conversationRequest(path = '', { method = 'GET', body, signal, timeout = 10000 } = {}) {
+export async function conversationRequest(path = '', { method = 'GET', body, signal, timeout = 60000 } = {}) {
   const controller = new AbortController()
-  const abort = () => controller.abort()
+  let timedOut = false
+  const abort = () => controller.abort(signal?.reason)
   signal?.addEventListener('abort', abort, { once: true })
   if (signal?.aborted) controller.abort()
-  const timer = setTimeout(abort, timeout)
+  const timer = setTimeout(() => { timedOut = true; controller.abort() }, timeout)
   try {
     const response = await fetch('/api/p33/conversations' + path, {
       method, signal: controller.signal, cache: 'no-store',
@@ -15,6 +16,13 @@ export async function conversationRequest(path = '', { method = 'GET', body, sig
     const data = await response.json()
     if (!response.ok) throw new Error(data.detail?.message || '会话操作失败，请稍后重试。')
     return data
+  } catch (error) {
+    if (timedOut) throw new Error(method === 'GET'
+      ? '读取会话超时，请点击“重新读取”重试。'
+      : '等待会话服务超时，操作可能已保存，请重新读取核对后重试。')
+    if (controller.signal.aborted) throw new DOMException('会话读取已取消。', 'AbortError')
+    if (error instanceof TypeError) throw new Error('暂时无法连接会话服务，请稍后重新读取。')
+    throw error
   } finally {
     clearTimeout(timer)
     signal?.removeEventListener('abort', abort)

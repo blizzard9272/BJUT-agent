@@ -1,5 +1,6 @@
 import { PORTAL_CATEGORIES, portalCategoryAliasMap } from './portal-categories.mjs';
 import { classifyNavigationFailure } from './failure-policy.mjs';
+import crypto from 'node:crypto';
 
 // Real notice data and locators stay inside the local collector process.
 export function scanScriptNoticeDom({ mode = 'records', descriptor = null, limit = 1000,
@@ -204,9 +205,15 @@ export function scanNoticeDetailDom({ expectedTitle, limit = 100000 }) {
         maxPdfLinks = Math.max(maxPdfLinks, [...node.querySelectorAll('a[href]')]
           .filter(link => /\.pdf(?:$|[?#])/i.test(link.href)).length);
       }
-      if (body.length >= 100 && body.length <= limit
+      const realAssets = [...node.querySelectorAll('img[src],img[data-src],img[data-original],a[href],object[data],embed[src]')].some(element => {
+        if (element.closest('header,footer,nav,button,[role="button"]')) return false;
+        const raw=element.getAttribute('data-src') || element.getAttribute('data-original') || element.getAttribute('src') || element.getAttribute('data') || element.getAttribute('href') || '';
+        if (element.tagName==='A' && !/\.(pdf|docx?|xlsx?)(?:$|[?#])/i.test(raw)) return false;
+        return /^data:/i.test(raw) ? /^data:image\/(png|jpeg);base64,[A-Za-z0-9+/=]{40,}$/i.test(raw) : raw.trim().length>1;
+      });
+      if (body.length > 0 && body.length <= limit
           && /(?:首次发布时间|最新发布时间|发布部门|发布单位|发布时间|发布日期)\s*[:：]/.test(body)
-          && substantiveCharacters(node) >= 30) {
+           && ((body.length >= 100 && substantiveCharacters(node) >= 30) || realAssets)) {
         candidates.push({ node, body });
         break;
       }
@@ -237,7 +244,7 @@ export function scanNoticeDetailDom({ expectedTitle, limit = 100000 }) {
     visible(image) && (image.naturalWidth >= 200 || image.naturalHeight >= 200)).length;
   return { valid: true, title: expectedTitle, body: chosen.body, date_rows: chosen.body,
     inline_images_not_read: unreadImages,
-    department, attachments: links.map(link => link.href).filter(url => /\.pdf(?:$|[?#])/i.test(url)).slice(0, 3),
+    department, attachments: links.map(link => link.href).filter(url => /\.pdf(?:$|[?#])/i.test(url)),
     canonical: document.querySelector('link[rel="canonical"]')?.href || null };
 }
 
@@ -256,7 +263,7 @@ export async function noticeDetailSource({ initialUrl, finalUrl, canonical = nul
 }
 
 export async function clickAndReadScriptNotice({ page, frame, descriptor, authorize,
-  blocked = () => 0, timeoutMs = 12000 }) {
+  blocked = () => 0, decisionForRequest = () => null, timeoutMs = 12000 }) {
   const initialUrl = frame.url();
   if (!(await authorize(initialUrl)).approved) throw Object.assign(new Error('denied'), { code: 'destination_scope_denied' });
   const handle = await frame.evaluateHandle(scanScriptNoticeDom, { mode: 'target', descriptor,
@@ -278,6 +285,10 @@ export async function clickAndReadScriptNotice({ page, frame, descriptor, author
   const frameReasons = {};
   let normalClickPerformed = false;
   let navigationFailed = false;
+  const navigations = [];
+  const onRequest = request => {
+    if (request.isNavigationRequest() && navigations.length < 32) navigations.push(request);
+  };
   // The counter belongs to the whole persistent browser. An unrelated blocked
   // image/API request must not replace validation of the selected detail.
   const onRequestFailed = request => {
@@ -288,6 +299,7 @@ export async function clickAndReadScriptNotice({ page, frame, descriptor, author
     } catch { /* closed or worker requests cannot establish a detail */ }
   };
   page.context().on('requestfailed', onRequestFailed);
+  page.context().on('request', onRequest);
   try {
     await target.click({ timeout: Math.min(timeoutMs, 8000) });
     normalClickPerformed = true;
@@ -327,6 +339,26 @@ export async function clickAndReadScriptNotice({ page, frame, descriptor, author
     throw Object.assign(new Error('timeout'), { code: 'notice_detail_unrecognized',
       diagnostics: { popup_count: popups.length, inspected_frames: inspectedFrames, last_reason: lastReason } });
   } catch (error) {
+    const navigationEvidence = [];
+    for (const request of navigations) {
+      let ownerMatched = false;
+      try { const owner = request.frame().page(); ownerMatched = owner === page || popups.includes(owner); }
+      catch { /* First popup requests may not have a bound frame. Keep unconfirmed. */ }
+      const raw = request.url();
+      const decision = await authorize(raw).catch(() => ({ approved: false }));
+      let parsed;
+      try { parsed = new URL(raw); } catch { continue; }
+      const routeDecision = decisionForRequest(request);
+      navigationEvidence.push({ owner_matched: ownerMatched,
+        url_sha256: crypto.createHash('sha256').update(raw).digest('hex'),
+        host_sha256: crypto.createHash('sha256').update(parsed.hostname).digest('hex'),
+        protocol: ['https:', 'http:'].includes(parsed.protocol) ? parsed.protocol : 'other',
+        port: Number(parsed.port || (parsed.protocol === 'https:' ? 443 : parsed.protocol === 'http:' ? 80 : 0)),
+        approved: decision.approved === true,
+        policy_reason: /^[a-z_]{3,80}$/.test(decision.reason || '') ? decision.reason : null,
+        failure_code: request.failure() ? classifyNavigationFailure(request.failure().errorText || '') : null,
+        route_decision: routeDecision });
+    }
     const popupStates = [];
     for (const popup of popups.filter(value=>!value.isClosed())) {
       const raw=popup.url();
@@ -351,6 +383,7 @@ export async function clickAndReadScriptNotice({ page, frame, descriptor, author
       navigation_failed: navigationFailed, blocked_request_delta: Math.max(0, blocked() - blockedBefore),
       popup_count: popups.length, inspected_frames: inspectedFrames, last_reason: lastReason,
       frame_reasons: frameReasons,
+      navigation_evidence: navigationEvidence,
       popup_states:popupStates,
       detail_evidence: lastDetailEvidence };
     throw error;
@@ -358,5 +391,6 @@ export async function clickAndReadScriptNotice({ page, frame, descriptor, author
     await target.dispose();
     page.off('popup', onPopup);
     page.context().off('requestfailed', onRequestFailed);
+    page.context().off('request', onRequest);
   }
 }

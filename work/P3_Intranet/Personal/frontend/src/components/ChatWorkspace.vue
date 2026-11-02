@@ -17,7 +17,7 @@ const inFlight = new Map(), controllers = new Set()
 const draftKey = 'bjut-conversation-drafts:' + props.spaceId
 const currentKey = 'bjut-conversation-current:' + props.spaceId
 const pendingKey = 'bjut-conversation-prepare:' + props.spaceId
-let version = 0, listVersion = 0, disposed = false, poll, refreshBusy = false
+let version = 0, listVersion = 0, disposed = false, poll, refreshBusy = false, historyController, lastRead = 0
 const busy = computed(() => preparing.value || turns.value.some(row => ['running','paused'].includes(row.status)))
 const canSend = computed(() => !loading.value && !busy.value && !error.value)
 const limitReached = computed(() => turns.value.at(-1)?.turn_no >= 32)
@@ -44,23 +44,29 @@ async function loadList(more = false) {
   finally { if (!disposed && v === listVersion) listLoading.value = false }
 }
 function newChat(updateRoute = true) {
+  historyController?.abort()
   saveDraft(); version++; active.value = ''; meta.value = null; turns.value = []; older.value = null
   loading.value = false; selectedSource.value = null; error.value = ''
   question.value = readStorage(draftKey, {}).new || ''; writeStorage(currentKey, ''); if (updateRoute) setRoute('')
   nextTick(() => composer.value?.focus())
 }
 async function open(tid, updateRoute = true) {
+  historyController?.abort()
+  const controller = historyController = new AbortController()
+  const sameConversation = active.value === tid
   saveDraft(); const v = ++version
-  active.value = tid; meta.value = null; turns.value = []; older.value = null; loading.value = true
+  active.value = tid; loading.value = true
+  if (!sameConversation) { meta.value = null; turns.value = []; older.value = null }
   selectedSource.value = null; error.value = ''
   question.value = readStorage(draftKey, {})[tid] || ''; writeStorage(currentKey, tid)
   if (updateRoute) setRoute(tid)
   try {
-    const data = validateTurns(await conversationRequest('/' + tid + '/turns'))
+    const data = validateTurns(await conversationRequest('/' + tid + '/turns', { signal: controller.signal }))
     if (disposed || v !== version) return
     meta.value = data.conversation; turns.value = data.items; older.value = data.next_cursor
+    lastRead = Date.now()
     void scrollToLatest()
-  } catch (e) { if (!disposed && v === version) error.value = e.message || '读取历史失败，请重试。' }
+  } catch (e) { if (!disposed && v === version && e.name !== 'AbortError') error.value = e.message || '读取历史失败，请重试。' }
   finally { if (!disposed && v === version) loading.value = false }
 }
 async function refresh() {
@@ -82,6 +88,7 @@ async function refresh() {
       page.items.forEach(row => incoming.set(row.request_id, row)); cursor = page.next_cursor
     }
     turns.value = [...incoming.values()].sort((a, b) => a.turn_no - b.turn_no)
+    lastRead = Date.now()
     older.value = cursor; error.value = ''
     if (nearBottom) void scrollToLatest()
     if (selectedSource.value) {
@@ -189,13 +196,17 @@ onMounted(async () => {
   if (tid) await Promise.all([loadList(), open(tid, !location.hash || location.hash.startsWith('#chat'))])
   else { question.value = readStorage(draftKey, {}).new || ''; await loadList() }
   if (disposed) return
-  poll = setInterval(refresh, 4000)
+  poll = setInterval(() => {
+    // Finished history still revalidates sources, without continuously reading the full index.
+    if (busy.value || (!error.value && Date.now() - lastRead >= 30000)) void refresh()
+  }, 4000)
   window.addEventListener('hashchange', routeChanged); window.addEventListener('focus', changed)
   document.addEventListener('visibilitychange', changed)
 })
 onBeforeUnmount(() => {
   saveDraft(); disposed = true; version++; listVersion++; clearInterval(poll)
   controllers.forEach(c => c.abort())
+  historyController?.abort()
   window.removeEventListener('hashchange', routeChanged); window.removeEventListener('focus', changed)
   document.removeEventListener('visibilitychange', changed)
 })
@@ -238,7 +249,8 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
-.conversation-turns { flex:1; min-height:0; overflow-y:auto; width:100%; max-width:var(--conversation-width); margin:0 auto; }
+.conversation-turns { flex:1; min-height:0; overflow-y:auto; width:100%; max-width:var(--conversation-width); margin:0 auto; scrollbar-width:none; -ms-overflow-style:none; }
+.conversation-turns::-webkit-scrollbar { display:none; width:0; height:0; }
 .conversation-notice { padding:12px 16px; margin:10px 0; background:var(--surface-soft, #f1f7f8); border-radius:10px; line-height:1.8; overflow-wrap:anywhere; }
 .conversation-turn { border-bottom:1px solid var(--line, #e1e9ec); padding-bottom:16px; }
 .chat-welcome { width:100%; max-width:var(--conversation-width); text-align:center; margin:auto auto 0; padding:0 0 28px; flex-shrink:0; }

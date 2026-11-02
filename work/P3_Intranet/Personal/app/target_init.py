@@ -82,6 +82,10 @@ def initialize() -> dict:
     setup(target)
     from conversation_store import upgrade as upgrade_conversations
     upgrade_conversations(target)
+    from processing_store import upgrade as upgrade_processing
+    upgrade_processing(target)
+    from asset_store import upgrade as upgrade_assets
+    upgrade_assets(target)
     run_id = ensure_budget_run(target, open_engine)
 
     runtime = HOME / 'runtime' / 'personal.json'
