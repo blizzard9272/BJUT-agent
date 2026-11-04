@@ -1,7 +1,6 @@
 """PID reuse must not misidentify an unrelated process as an owned PG app."""
 import sys
 from pathlib import Path
-sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'tools'))
 import p1_demo
 
 def test_database_shutdown_checks_creation_identity_and_ignores_console_hosts(monkeypatch):

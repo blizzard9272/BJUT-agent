@@ -1,3 +1,5 @@
+> 2026-11-03 第二项归位：当前唯一前端 `frontend`、采集器 `services/portal-collector`、解析器 `services/document-parser`、工程入口 `scripts/project.ps1`。正式源码不再加载旧 Personal 业务目录；私有安装/数据仍原地，生产未切换。新入口必须使用明确配置，不使用以下历史默认命令操作生产。详见 [第二项交付](前端与独立服务迁移交付.md)。
+
 # 个人附件解析环境安装
 
 当前支持的环境是 Windows、项目路径 `D:\SoftwareProjects\BJUT-agent`、Python 3.11 和默认 Ubuntu WSL。DOC 的路径与断网检查按该部署编写；迁移其他目录或平台需适配并重新验证，不能直接声称可移植。

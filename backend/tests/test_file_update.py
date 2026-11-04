@@ -8,15 +8,15 @@ import unittest
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
-from file_import import FileImportService
-from file_update import FileUpdateService
-from file_documents import read_original
-from main import create_app
-from retrieval import search, validate_evidence, IndexUnavailable, build_index, prepare_embeddings, load_snapshot
+from ingestion.file_import import FileImportService
+from ingestion.file_update import FileUpdateService
+from documents.file_documents import read_original
+from api.application import create_app
+from retrieval.search import search, validate_evidence, IndexUnavailable, build_index, prepare_embeddings, load_snapshot
 from test_embedding import FakeEmbedding
-from vector_cache import chunk_key
-from storage import init_db, connect, get_document, list_documents
-from web_import import ImportProblem
+from retrieval.vector_cache import chunk_key
+from persistence.storage import init_db, connect, get_document, list_documents
+from ingestion.web_import import ImportProblem
 
 PDF = (Path(__file__).parent/'fixtures/pdf/中文分页核验-20240101.pdf').read_bytes()
 OLD = '玉兰档案核验旧版：办理地址为东楼，需携带白色登记册。'.encode()
@@ -50,7 +50,7 @@ class FileUpdateTest(unittest.TestCase):
     def test_preview_cancel_expiry_keep_everything(self):
         p=self.preview();self.assertEqual(self.before,self.business())
         self.assertEqual(len(list((self.db.parent/'uploads').iterdir())),2)
-        self.assertEqual([f['id'] for f in p['affected_faqs']],[1])
+        self.assertEqual(p['affected_faqs'],[])
         self.service.cancel(p['preview_id'])
         with self.assertRaises(ImportProblem):self.service.confirm(p['preview_id'])
         p=self.preview()
@@ -61,12 +61,12 @@ class FileUpdateTest(unittest.TestCase):
     def test_exact_bytes_id_first_collection_faq_and_old_original_retained(self):
         old=get_document(self.db,1);p=self.preview();r=self.service.confirm(p['preview_id'])
         new=get_document(self.db,1)
-        self.assertEqual(r['bm25_status'],'ready');self.assertEqual(r['affected_faq_ids'],[1])
+        self.assertEqual(r['bm25_status'],'ready');self.assertEqual(r['affected_faq_ids'],[])
         self.assertEqual(new['id'],1);self.assertEqual(new['collected_at'],old['collected_at'])
         self.assertEqual(new['body'],p['after']['body']);self.assertEqual(read_original(new,self.db),NEW)
         self.assertNotEqual(new['file_path'],old['file_path']);self.assertEqual(read_original(old,self.db),OLD)
         business=self.business();self.assertEqual(business['documents'][1],self.before['documents'][1])
-        self.assertEqual(business['faqs'][0]['review_status'],'pending');self.assertIsNone(business['faqs'][0]['reviewed_at'])
+        self.assertEqual(business['faqs'],self.before['faqs'])
         self.assertEqual(business['faqs'][1],self.before['faqs'][1]);self.assertEqual(business['faq_sources'],self.before['faq_sources'])
         self.assertTrue(self.service.info(1)['updated_at'])
 
@@ -104,7 +104,7 @@ class FileUpdateTest(unittest.TestCase):
         p=self.preview();key=p['preview_id']
         with ThreadPoolExecutor(max_workers=2) as pool:results=list(pool.map(lambda _:self.service.confirm(key),range(2)))
         before=self.business();stamp=self.service.info(1)['updated_at']
-        with patch('file_update.write_original',side_effect=AssertionError('must not write')):
+        with patch('ingestion.file_update.write_original',side_effect=AssertionError('must not write')):
             restarted=FileUpdateService(self.db)
             with patch.object(restarted,'reindex',side_effect=AssertionError('must not rebuild')):
                 self.assertEqual(restarted.confirm(key),results[0])
@@ -127,20 +127,19 @@ class FileUpdateTest(unittest.TestCase):
     def test_tampered_old_source_original_and_faq_impact_refuse(self):
         p=self.preview()
         with closing(connect(self.db)) as c,c:c.execute("UPDATE faqs SET question='新问句' WHERE id=1")
-        with self.assertRaises(ImportProblem) as e:self.service.confirm(p['preview_id'])
-        self.assertEqual(e.exception.code,'stale_preview')
-        p=self.preview();old=get_document(self.db,1)
+        self.assertEqual(self.service.confirm(p['preview_id'])['bm25_status'],'ready')
+        p=self.preview(raw=OLD);old=get_document(self.db,1)
         (self.db.parent/'uploads'/old['file_path']).write_bytes(b'tampered')
         with self.assertRaises(ImportProblem):self.service.confirm(p['preview_id'])
         self.assertEqual(get_document(self.db,1),old)
 
     def test_disk_failure_and_db_rollback_clean_only_new_original(self):
         p=self.preview();key=p['preview_id']
-        with patch('file_update.write_original',side_effect=OSError('injected')):
+        with patch('ingestion.file_update.write_original',side_effect=OSError('injected')):
             with self.assertRaises(ImportProblem) as e:self.service.confirm(key)
             self.assertEqual(e.exception.code,'save_failed')
         self.assertEqual(self.before,self.business())
-        with closing(connect(self.db)) as c,c:c.execute("CREATE TRIGGER reject_pending BEFORE UPDATE ON faqs BEGIN SELECT RAISE(ABORT,'injected'); END")
+        with closing(connect(self.db)) as c,c:c.execute("CREATE TRIGGER reject_pending BEFORE UPDATE ON documents BEGIN SELECT RAISE(ABORT,'injected'); END")
         with self.assertRaises(ImportProblem):self.service.confirm(key)
         self.assertEqual(self.before,self.business());self.assertEqual(len(list((self.db.parent/'uploads').iterdir())),2)
         with closing(connect(self.db)) as c,c:c.execute('DROP TRIGGER reject_pending')
@@ -166,7 +165,7 @@ class FileUpdateTest(unittest.TestCase):
             self.assertNotIn('file_path',json.dumps(p))
             self.assertEqual(c.post(f"/api/file-updates/previews/{p['preview_id']}/confirm").status_code,200)
             self.assertEqual(c.get('/api/file-updates/documents/1').json()['last_result']['document_id'],1)
-            self.assertEqual(c.get('/api/faqs/1').status_code,409)
+            self.assertEqual(c.get('/api/faqs/1').status_code,410)
             self.assertEqual(c.post('/api/file-updates/documents/999/preview?filename=a.txt',content=NEW).status_code,404)
             self.assertEqual(c.post('/api/file-updates/documents/1/preview?filename=../bad.txt',content=NEW).status_code,400)
             self.assertEqual(c.post('/api/file-updates/documents/1/preview?filename=a.txt&path=x',content=NEW).status_code,400)
@@ -188,7 +187,7 @@ class FileUpdateTest(unittest.TestCase):
         self.assertEqual(sum(len(texts) for kind,texts in fake.calls if kind=='document'),1)
         self.assertEqual(search('玉兰档案核验',self.db,embedding_client=fake)['retrieval_mode'],'hybrid')
         calls=len(fake.calls);service.reindex(1);service.confirm(p['preview_id']);self.assertEqual(calls,len(fake.calls))
-        self.assertEqual(self.business()['faqs'][0]['review_status'],'pending')
+        self.assertEqual(self.business()['faqs'][0]['review_status'],'reviewed')
 
     def test_unchanged_and_cancel_keep_persistent_index_recovery(self):
         key=self.preview()['preview_id']
@@ -211,7 +210,7 @@ class FileUpdateTest(unittest.TestCase):
 
     def test_partial_write_and_generated_name_collision_never_delete_old(self):
         p=self.preview();old=get_document(self.db,1)
-        with patch('file_import.os.fsync',side_effect=OSError('disk failure')):
+        with patch('ingestion.file_import.os.fsync',side_effect=OSError('disk failure')):
             with self.assertRaises(ImportProblem):self.service.confirm(p['preview_id'])
         self.assertEqual(len(list((self.db.parent/'uploads').iterdir())),2)
         with closing(connect(self.db)) as c:

@@ -6,12 +6,12 @@ from concurrent.futures import ThreadPoolExecutor
 import httpx,pytest
 from langgraph.checkpoint.postgres import PostgresSaver
 from langchain_core.messages import AIMessage,HumanMessage,ToolMessage
-import rag_agent as a
-from rag_state import Store,StepUncertain,connect,STATE_VERSION,assert_ready
-from rag_graph import Workflow,new_state
-from rag_langchain import wire,from_wire,ai_message,tools_for,GatewayChatModel
-from rag_budget import RagBudget
-from llm_client import ModelError
+from agent import rag_agent as a
+from agent.rag_state import Store, StepUncertain, connect, STATE_VERSION, assert_ready
+from agent.rag_graph import Workflow, new_state
+from integrations.rag_langchain import wire, from_wire, ai_message, tools_for, GatewayChatModel
+from persistence.rag_budget import RagBudget
+from integrations.llm_client import ModelError
 
 TARGET=os.environ.get('BJUT_P2_TEST_TARGET')
 pytestmark=pytest.mark.skipif(not TARGET,reason='Requires isolated P2 real PostgreSQL target')

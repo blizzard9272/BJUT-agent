@@ -7,12 +7,12 @@ import unittest
 from unittest.mock import Mock
 
 from fastapi.testclient import TestClient
-from ingestion import DocumentInput, import_documents
-from retrieval import build_index, search
-from storage import connect
-from main import create_app
-from llm_client import ModelReply, ModelError
-from qa import ask
+from ingestion.ingestion import DocumentInput, import_documents
+from retrieval.search import build_index, search
+from persistence.storage import connect
+from api.application import create_app
+from integrations.llm_client import ModelReply, ModelError
+from agent.qa import ask
 
 QUESTIONS = [
     '我想知道2027年非全日制研究生的报考条件是什么？',
@@ -91,13 +91,10 @@ class QATest(unittest.TestCase):
         result = ask('图书馆开放时间',self.db,self.client)
         self.assertEqual(result['status'],'no_results')
         self.client.generate.assert_not_called()
-        from faqs import FAQInput, prepare_faqs
-        seed = Path(__file__).resolve().parents[1] / 'seed/official_faqs.json'
-        prepare_faqs([FAQInput.model_validate(d) for d in json.loads(seed.read_text(encoding='utf-8'))],self.db)
         self.execute("UPDATE retrieval_state SET status='failed'")
         with TestClient(create_app(self.db, model_client=self.client)) as client:
             self.assertEqual(client.post('/api/ask',json={'query':QUESTIONS[1]}).status_code,503)
-            self.assertEqual(client.get('/api/faqs/1').status_code,200)
+            self.assertEqual(client.get('/api/faqs/1').status_code,410)
         self.client.generate.assert_not_called()
 
     def test_invalid_citations_and_model_output_are_not_success(self):

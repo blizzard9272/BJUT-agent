@@ -1,2 +1,30 @@
+[build-system]
+requires = ["setuptools==65.5.0", "wheel==0.45.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bjut-campus-backend"
+version = "0.1.0"
+description = "Campus evidence and document backend"
+requires-python = ">=3.11"
+dynamic = ["dependencies"]
+
+[project.scripts]
+bjut-backend = "main:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+py-modules = ["main"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements.txt"]}
+
 [tool.fastapi]
-entrypoint = "main:app"
+entrypoint = "main:create_app"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = ["_output"]

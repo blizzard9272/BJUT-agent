@@ -9,15 +9,15 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 from pypdf import PdfReader,PdfWriter
 from pypdf.generic import DecodedStreamObject,NameObject
-from file_import import FileImportService
-from file_documents import read_original,file_fingerprint
-from pdf_documents import extract_pdf,document_pages,MAX_PAGE_STREAM
-from main import create_app
-from retrieval import build_index,search,IndexUnavailable
-from storage import init_db,connect,get_document,list_documents
-from qa import ask,identity
-from llm_client import ModelReply
-from web_import import ImportProblem
+from ingestion.file_import import FileImportService
+from documents.file_documents import read_original, file_fingerprint
+from documents.pdf_documents import extract_pdf, document_pages, MAX_PAGE_STREAM
+from api.application import create_app
+from retrieval.search import build_index, search, IndexUnavailable
+from persistence.storage import init_db, connect, get_document, list_documents
+from agent.qa import ask, identity
+from integrations.llm_client import ModelReply
+from ingestion.web_import import ImportProblem
 
 SAMPLES=Path(__file__).resolve().parent/'fixtures/pdf'
 RAW=(SAMPLES/'中文分页核验-20240101.pdf').read_bytes()
@@ -95,7 +95,7 @@ class PDFImportTest(unittest.TestCase):
 
     def test_parser_timeout_is_clear(self):
         import subprocess
-        with patch('pdf_documents.subprocess.run',side_effect=subprocess.TimeoutExpired('extract',20)):
+        with patch('documents.pdf_documents.subprocess.run',side_effect=subprocess.TimeoutExpired('extract',20)):
             with self.assertRaisesRegex(ValueError,'20秒'):extract_pdf(RAW+b'\n% timeout probe')
 
     def test_page_projection_corresponds_to_original_physical_page(self):

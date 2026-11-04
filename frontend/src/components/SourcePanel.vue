@@ -1,10 +1,11 @@
 <script setup>
+import SourceAttachment from './SourceAttachment.vue'
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import AppIcon from './AppIcon.vue'
 import MarkdownContent from './MarkdownContent.vue'
 import { fileUrl, documentUrl, pdfPageUrl } from '../api'
-const props = defineProps({ open: Boolean, mobile: Boolean, source: { type: Object, required: true }, reviewedAt: String, indexedAt: String })
-const emit = defineEmits(['close'])
+const props = defineProps({ open: Boolean, mobile: Boolean, source: { type: Object, required: true }, indexedAt: String })
+const emit = defineEmits(['close', 'open-portal'])
 const dialog = ref(null)
 const sourceHost = computed(() => {
   try { return new URL(props.source.url).hostname }
@@ -46,14 +47,18 @@ onBeforeUnmount(() => window.removeEventListener('keydown', keydown))
 <template>
   <component :is="mobile ? 'dialog' : 'aside'" v-if="open" ref="dialog" class="source-drawer" aria-labelledby="source-heading" @cancel.prevent="closed" @click="backdrop">
     <div class="drawer-head"><h2 id="source-heading">来源详情</h2><button type="button" class="icon-button" aria-label="关闭来源详情" @click="closed"><AppIcon name="close" /></button></div>
-    <span class="badge">{{ source.source_kind === 'file' ? '上传资料' : '官方网页' }}</span>
-    <h2 class="source-title">{{ source.title }}</h2>
-    <div class="source-meta"><p>来源：{{ source.source_kind === 'file' ? source.file_name : sourceHost }}</p><p>发布时间：{{ source.published_at || '未提供' }}</p><p>首次收录：{{ dateTime(source.collected_at) }}</p><template v-if="indexedAt"><p>{{ source.locator }}</p><p v-if="source.admission_year">招生年度：{{ source.admission_year }}（标题标示）</p><p>索引准备：{{ dateTime(indexedAt) }}</p></template><p v-else>答案复核：{{ dateTime(reviewedAt) }}</p></div>
+    <span class="badge">{{ source.attachment ? '通知关联附件' : source.source_kind === 'file' ? '上传资料' : source.origin === 'portal' ? '校园门户通知' : '官方网页' }}</span>
+    <h2 v-if="!source.attachment" class="source-title">{{ source.title }}</h2>
+    <div v-if="!source.attachment" class="source-meta"><p>来源：{{ source.attachment?.original_name || (source.source_kind === 'file' ? source.file_name : sourceHost) }}</p><template v-if="source.origin === 'portal'"><p>首次发布：{{ source.first_published_at_raw || source.first_published_at || '未提供' }}</p><p>最新更新：{{ source.latest_published_at_raw || source.latest_published_at || '未提供' }}</p><p>栏目日期：{{ source.list_published_at || '未提供' }}</p></template><p v-else>发布时间：{{ source.published_at || '未提供' }}</p><p>首次收录：{{ dateTime(source.collected_at) }}</p><template v-if="indexedAt"><p>{{ source.locator }}</p><p v-if="source.admission_year">招生年度：{{ source.admission_year }}（标题标示）</p><p>索引准备：{{ dateTime(indexedAt) }}</p></template></div>
     <p v-if="!indexedAt && source.locator" class="source-meta">{{ source.locator }}</p>
-    <hr class="rule"><h3>{{ indexedAt ? '检索依据的摘录' : '回答所依据的摘录' }}</h3><p v-if="indexedAt && source.context" class="source-meta">所属上文（原文）：{{ source.context }}</p><div class="preview-box faq-excerpt"><MarkdownContent :content="source.excerpt" trim-navigation /></div>
-    <div class="source-actions">
+    <template v-if="!source.attachment"><hr class="rule"><h3>{{ indexedAt ? '检索依据的摘录' : '回答所依据的摘录' }}</h3><p v-if="indexedAt && source.context" class="source-meta">所属上文（原文）：{{ source.context }}</p><div class="preview-box faq-excerpt"><MarkdownContent :content="source.excerpt" trim-navigation /></div>
+    </template>
+    <SourceAttachment v-if="source.attachment" :info="source.attachment" />
+    <details v-if="source.attachment" class="source-quote-details"><summary>查看本段引用的文字摘录</summary><MarkdownContent :content="source.excerpt" trim-navigation /></details>
+    <div v-if="!source.attachment" class="source-actions">
       <a v-if="pdfPageUrl(source)" class="button primary" :href="pdfPageUrl(source)" target="_blank" rel="noopener noreferrer">查看原件第{{ source.page_number }}页</a>
       <template v-if="fileUrl(source)"><a class="button primary" :href="fileUrl(source)" download>下载原件</a><a class="button" :href="`#materials/${source.document_id}`" @click="closed">查看资料正文</a></template>
+      <button v-else-if="source.origin === 'portal'" type="button" class="button primary" @click="$emit('open-portal', source.document_id)">在独立门户窗口打开原文</button>
       <a v-else-if="documentUrl(source.url)" class="button primary" :href="documentUrl(source.url)" target="_blank" rel="noopener noreferrer">打开官方原文</a>
     </div>
     <p v-if="source.page_number" class="source-meta">对应原件第 {{ source.page_number }} 页；查看器打开该页的单页视图，显示 1/1。下载可取得完整原件。</p>

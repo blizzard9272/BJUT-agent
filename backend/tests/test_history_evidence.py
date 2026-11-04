@@ -5,10 +5,10 @@ from hashlib import sha256
 from concurrent.futures import ThreadPoolExecutor
 import pytest
 
-import retrieval
-from ingestion import DocumentInput, import_documents
-from file_documents import file_fingerprint
-from storage import connect
+from retrieval import search as retrieval
+from ingestion.ingestion import DocumentInput, import_documents
+from documents.file_documents import file_fingerprint
+from persistence.storage import connect
 
 
 @pytest.fixture

@@ -10,9 +10,9 @@ from unittest.mock import patch
 
 import httpx
 
-import m62_budget
-from embedding_client import EmbeddingClient, EmbeddingSettings, EmbeddingError
-from llm_client import BailianClient, ModelError, Settings as AnswerSettings
+from persistence import m62_budget
+from integrations.embedding_client import EmbeddingClient, EmbeddingSettings, EmbeddingError
+from integrations.llm_client import BailianClient, ModelError, Settings as AnswerSettings
 
 
 class M62BudgetTest(unittest.TestCase):

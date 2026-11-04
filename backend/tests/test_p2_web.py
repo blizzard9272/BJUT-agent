@@ -2,8 +2,8 @@
 import json
 import httpx,pytest
 from test_p2_graph import context,TARGET
-from rag_state import Store
-import rag_agent as a
+from agent.rag_state import Store
+from agent import rag_agent as a
 pytestmark=pytest.mark.skipif(not TARGET,reason='Requires isolated P2 real PostgreSQL target')
 URL='https://www.bjut.edu.cn/p2-mock.html'
 BODY='明确标记的Mock网页正文：受理地点为东楼二层。这不是学校真实政策。'

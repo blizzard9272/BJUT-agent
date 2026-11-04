@@ -35,13 +35,13 @@ function format(v) { return /\.pdf$/i.test(v.file_name) ? 'PDF' : /\.md$/i.test(
 function time(value) { return value ? new Intl.DateTimeFormat('zh-CN', { dateStyle: 'medium', timeStyle: 'short', timeZone: 'Asia/Shanghai' }).format(new Date(value)) : '尚无记录' }
 function validPreview(v) {
   return v && v.document_id === props.document.id && /^[a-f0-9]{32}$/.test(v.preview_id)
-    && Number.isFinite(Date.parse(v.expires_at)) && Array.isArray(v.affected_faqs) && Array.isArray(v.warnings)
+    && Number.isFinite(Date.parse(v.expires_at)) && Array.isArray(v.warnings)
     && [v.before, v.after].every(d => d?.title && d.body && d.source_kind === 'file' && d.url === null && d.published_at === null
       && /\.(txt|md|pdf)$/i.test(d.file_name) && d.file_size > 0 && /^[a-f0-9]{64}$/.test(d.file_sha256)
       && /^[a-f0-9]{64}$/.test(d.content_fingerprint) && (format(d) === 'PDF' ? validPages(d.pages, d.body) : d.pages == null))
 }
 function validResult(v) {
-  return v?.document_id === props.document.id && v.message && Array.isArray(v.affected_faq_ids)
+  return v?.document_id === props.document.id && v.message
     && ['updated','updated_semantic_degraded','updated_index_failed','updated_index_pending'].includes(v.status)
     && ['ready','failed','pending'].includes(v.bm25_status) && ['ready','degraded','disabled','pending'].includes(v.semantic_status)
 }
@@ -108,7 +108,7 @@ async function cancel() {
   if (busy.value || uncertain.value) return
   if (preview.value && !await request('cancel', `previews/${preview.value.preview_id}`, { method: 'DELETE' })) return
   preview.value = null; choosing.value = false; file.value = null; evidence.value = null
-  feedback.value = '已保留当前版本，原件、正文、索引与标准问答均未改变。'
+  feedback.value = '已保留当前版本，原件、正文与索引均未改变。'
   await loadInfo()
 }
 async function retryIndex() {
@@ -151,11 +151,11 @@ onBeforeUnmount(() => { version++; searchVersion++; controller?.abort(); searchC
         <article v-for="(value, label) in { '当前已收录版本': preview.before, '本次上传版本': preview.after }" :key="label" class="panel update-version"><h4>{{ label }}</h4><dl class="material-metadata"><div><dt>资料标题</dt><dd>{{ value.title }}</dd></div><div><dt>原件文件名</dt><dd>{{ value.file_name }}</dd></div><div><dt>文件格式与大小</dt><dd>{{ format(value) }} · {{ value.file_size }} 字节</dd></div><div><dt>正文</dt><dd>{{ value.body.length }} 字符{{ value.pages ? ` · ${value.pages.length} 个物理页` : '' }}</dd></div></dl><PdfPages v-if="value.pages" :pages="value.pages" /><div v-else class="preview-box update-body" tabindex="0" :aria-label="label + '正文'">{{ value.body }}</div></article>
       </div>
       <p v-for="warning in preview.warnings" :key="warning" class="muted">{{ warning }}</p>
-      <section class="notice warning update-notice"><div><strong>关联标准问答影响：{{ preview.affected_faqs.length }} 条</strong><p>确认后关联标准答案暂停，变为待复核；不会自动批准。</p><ul v-if="preview.affected_faqs.length"><li v-for="faq in preview.affected_faqs" :key="faq.id">{{ faq.question }}（{{ faq.review_status === 'pending' ? '已待复核' : '确认后待复核' }}）</li></ul><p v-else>当前没有关联标准问答。</p></div></section>
+
       <div class="form-footer"><button type="button" class="btn" :disabled="Boolean(busy) || uncertain" @click="cancel">保留当前版本</button><button type="button" class="btn primary" :disabled="Boolean(busy)" @click="confirm">{{ uncertain ? '重试同一确认' : '确认替换' }}</button></div>
     </section>
     <section v-if="result && ((!preview && !choosing) || needsIndex)" class="update-result" aria-label="替换结果">
-      <div class="notice update-notice" :class="needsIndex ? 'warning' : 'success'" role="status"><div><strong>{{ preview || choosing ? '上次已保存版本的索引状态' : result.bm25_status === 'ready' ? '文件资料已替换' : '新版本已保存，检索暂不可用' }}</strong><p v-if="preview || choosing">下方状态属于当前已保存版本；本次新选择的文件尚未确认替换。</p><p>{{ result.message }}</p><p>关键词索引：{{ { ready: '已就绪', failed: '失败，已暂停检索', pending: '尚未完成' }[result.bm25_status] }} · 语义索引：{{ { ready: '已就绪', disabled: '未启用', degraded: '暂不可用，已降级', pending: '尚未完成' }[result.semantic_status] }}</p><p>关联标准问答 {{ result.affected_faq_ids.length }} 条，保持待复核。</p><button v-if="needsIndex" type="button" class="btn" :disabled="Boolean(busy)" @click="retryIndex">{{ result.bm25_status === 'ready' ? '重试语义索引' : '重试建立索引' }}</button><a class="button" :href="`/api/documents/${document.id}/original`" download>下载当前原件</a></div></div>
+      <div class="notice update-notice" :class="needsIndex ? 'warning' : 'success'" role="status"><div><strong>{{ preview || choosing ? '上次已保存版本的索引状态' : result.bm25_status === 'ready' ? '文件资料已替换' : '新版本已保存，检索暂不可用' }}</strong><p v-if="preview || choosing">下方状态属于当前已保存版本；本次新选择的文件尚未确认替换。</p><p>{{ result.message }}</p><p>关键词索引：{{ { ready: '已就绪', failed: '失败，已暂停检索', pending: '尚未完成' }[result.bm25_status] }} · 语义索引：{{ { ready: '已就绪', disabled: '未启用', degraded: '暂不可用，已降级', pending: '尚未完成' }[result.semantic_status] }}</p><button v-if="needsIndex" type="button" class="btn" :disabled="Boolean(busy)" @click="retryIndex">{{ result.bm25_status === 'ready' ? '重试语义索引' : '重试建立索引' }}</button><a class="button" :href="`/api/documents/${document.id}/original`" download>下载当前原件</a></div></div>
       <section v-if="result.bm25_status === 'ready' && !preview && !choosing" class="panel import-search"><h3>核对新依据</h3><p class="muted">检索保存后的正文，此处不生成回答。</p><form class="row" @submit.prevent="verifySearch"><label class="field" for="replacement-search"><span>检索关键词</span><input id="replacement-search" v-model="query" maxlength="1000" required></label><button type="submit" class="btn" :disabled="searching || !query.trim()">{{ searching ? '检索中…' : '检索资料' }}</button></form><p v-if="searchError" role="alert">{{ searchError }}</p><div v-if="evidence"><p role="status">{{ evidence.message }}</p><article v-for="hit in evidence.hits" :key="hit.chunk_id" class="source-card"><h4>{{ hit.title }}{{ hit.document_id === document.id ? ' · 本篇资料' : '' }}</h4><p class="source-meta">上传资料 · {{ hit.file_name }} · {{ hit.locator }}</p><p v-if="hit.context" class="source-meta">所属上文：{{ hit.context }}</p><p class="faq-excerpt">{{ hit.excerpt }}</p><a v-if="pdfPageUrl(hit)" class="button" :href="pdfPageUrl(hit)" target="_blank" rel="noopener noreferrer">查看原件第{{ hit.page_number }}页</a><a v-if="fileUrl(hit)" class="button" :href="fileUrl(hit)" download>下载原件</a></article></div></section>
     </section>
   </section>

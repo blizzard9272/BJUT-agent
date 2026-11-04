@@ -21,13 +21,12 @@ from psycopg import sql
 import pytest
 
 ROOT=Path(__file__).resolve().parents[2]
-sys.path.insert(0,str(ROOT/'tools'))
 from p1_database import (HOME,RUNTIME,bootstrap,create_target,import_snapshot,sha,
     target_manifest,write_json,assert_target_ready)
 from p1_demo import ACTIVE,restore,start
 import p1_restore
-from postgres_store import engine_for
-from rag_budget import RagBudget
+from persistence.postgres_store import engine_for
+from persistence.rag_budget import RagBudget, POLICY
 
 pytestmark=pytest.mark.skipif(os.environ.get('BJUT_P1_RESTORE_TESTS')!='1',reason='Requires disposable real PostgreSQL restore targets')
 BACKUP=HOME/'backups/20261019T132331-c6405897'
@@ -90,7 +89,7 @@ def test_no_receipt_business_data_refused():
 def test_ledger_only_refused():
     target=empty('ledger')
     with engine_for(str(target.resolve())).begin() as c:
-        policy=json.dumps(__import__('rag_budget').POLICY,sort_keys=True,separators=(',',':'))
+        policy=json.dumps(POLICY,sort_keys=True,separators=(',',':'))
         c.exec_driver_sql('INSERT INTO rag_run VALUES(1,%s,%s,%s)',(RUN,policy,'2026-10-19'))
     budget=RagBudget(target,RUN);request=budget.reserve('model','MOCK-restore-ledger-only',payload_bytes=0)
     budget.settle(request,input_tokens=0,output_tokens=0)
@@ -178,7 +177,6 @@ def test_same_name_process_conflict(monkeypatch):
         try:
             assert entered.wait(30)
             before=tree(target.parent.parent)
-            code="import sys;sys.path[:0]=['tools','backend'];from p1_demo import restore;restore(sys.argv[1],sys.argv[2])"
             second=subprocess.run([str(PYTHON),'-c',code,str(BACKUP),name('concurrent')],cwd=ROOT,capture_output=True,timeout=30)
             assert second.returncode!=0
             assert tree(target.parent.parent)==before

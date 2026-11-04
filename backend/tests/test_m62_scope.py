@@ -7,8 +7,7 @@ from fastapi import FastAPI, Request
 from fastapi.testclient import TestClient
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "work" / "M6.2" / "tools"))
-from serve_m62 import install_fixed_scope_middleware
+from legacy_scope_fixture import install_fixed_scope_middleware
 
 
 class M62ScopeMiddlewareTest(unittest.TestCase):

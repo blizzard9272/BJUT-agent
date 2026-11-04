@@ -5,8 +5,8 @@ from pathlib import Path
 def test_guard_allows_windows_event_loop_and_blocks_external(tmp_path):
     script='''
 import asyncio,json,socket,sys
-from local_network import install
-from llm_client import ModelError
+from security.model_network import install
+from integrations.llm_client import ModelError
 install(sys.argv[1])
 asyncio.run(asyncio.sleep(0))
 for dest in [('1.1.1.1',443),('192.168.1.1',80),('127.0.0.1',11434)]:

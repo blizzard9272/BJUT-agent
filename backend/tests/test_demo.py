@@ -10,13 +10,12 @@ import unittest
 from unittest.mock import patch, Mock
 
 from fastapi.testclient import TestClient
-from main import create_app
-from llm_client import BailianClient, ModelError
-from embedding_client import EmbeddingClient, EmbeddingSettings, EmbeddingError
-from version import APP_VERSION
+from api.application import create_app
+from integrations.llm_client import BailianClient, ModelError
+from integrations.embedding_client import EmbeddingClient, EmbeddingSettings, EmbeddingError
+from core.version import APP_VERSION
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / 'tools'))
 from demo_data import copy_bundle, tables, originals, assert_preserved, initialize_demo, reset_demo, verify_bundle
 
 
@@ -47,7 +46,7 @@ class DemoTest(unittest.TestCase):
             self.assertEqual(c.get('/openapi.json').json()['info']['version'], APP_VERSION)
             self.assertEqual(c.get('/docs').status_code, 200)
             self.assertEqual(c.get('/api/documents').json(), [])
-            self.assertEqual(c.get('/api/faqs').json(), [])
+            self.assertEqual(c.get('/api/faqs').status_code,410)
 
     def test_old_formal_snapshot_migrates_preserving_every_old_row_and_original(self):
         copy_bundle(ROOT / 'backend/data/bjut.sqlite3', self.home / 'copy')
@@ -56,12 +55,7 @@ class DemoTest(unittest.TestCase):
         old_faqs = before['faqs']['rows']
         for _ in range(2):
             with TestClient(create_app(db, frontend_dist=self.dist)) as c:
-                result = c.get('/api/faqs').json()
-                self.assertEqual(len(result), len(old_faqs))
-                for row in result:
-                    old = next(dict(zip(before['faqs']['columns'], r)) for r in old_faqs if r[0] == row['id'])
-                    self.assertEqual(row['answer'], old['answer'])
-                    self.assertTrue(row['sources'])
+                self.assertEqual(c.get('/api/faqs').status_code,410)
                 for d in c.get('/api/documents').json():
                     if d['source_kind'] == 'file':
                         self.assertEqual(c.get(d['download_url']).status_code, 200)

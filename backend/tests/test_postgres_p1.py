@@ -11,20 +11,18 @@ import numpy as np
 import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import text
-from storage import connect,get_document
-from postgres_store import engine_for,runtime_database
-from rag_budget import RagBudget
-from retrieval import load_snapshot,search,build_index,validate_evidence,IndexUnavailable
-from vector_cache import semantic_scores,read_vector,store_vector,digest,chunk_key
-from embedding_client import EmbeddingSettings,EmbeddingReply,EmbeddingError
-from file_import import FileImportService
-from file_update import FileUpdateService
-from document_status import DocumentStatusService
-from faq_management import FAQService,SaveFAQ
-from web_import import ImportProblem,extract_article
-from web_update import UpdateService
-from ingestion import import_documents
-from main import create_app
+from persistence.storage import connect, get_document
+from persistence.postgres_store import engine_for, runtime_database
+from persistence.rag_budget import RagBudget
+from retrieval.search import load_snapshot, search, build_index, validate_evidence, IndexUnavailable
+from retrieval.vector_cache import semantic_scores, read_vector, store_vector, digest, chunk_key
+from integrations.embedding_client import EmbeddingSettings, EmbeddingReply, EmbeddingError
+from ingestion.file_import import FileImportService
+from ingestion.file_update import FileUpdateService
+from ingestion.web_import import ImportProblem, extract_article
+from ingestion.web_update import UpdateService
+from ingestion.ingestion import import_documents
+from api.application import create_app
 
 TARGET=os.environ.get('BJUT_P1_TEST_TARGET')
 pytestmark=pytest.mark.skipif(not TARGET,reason='Requires isolated real PostgreSQL P1 target')
@@ -50,8 +48,8 @@ def test_imported_relations_runtime_and_exact_cost(db):
         assert c.exec_driver_sql('SELECT SUM(CASE WHEN status=\'settled\' THEN actual_cost_numeric ELSE reserved_cost_numeric END)::text FROM rag_requests').scalar_one()==RagBudget(db,RUN).snapshot()['cost_yuan_reserved_or_actual']
 
 def test_cached_cosine_matches_numpy_and_sqlite_evidence(db,tmp_path):
-    from vector_cache import read_vector
-    from postgres_vectors import cosine_scores
+    from retrieval.vector_cache import read_vector
+    from persistence.postgres_vectors import cosine_scores
     import shutil
     frozen=Path(json.loads((ROOT/'work/P1_PostgreSQL/frozen-source.json').read_text())['path'])
     local=tmp_path/'bjut.sqlite3';shutil.copy2(frozen/'bjut.sqlite3',local);shutil.copytree(frozen/'uploads',tmp_path/'uploads')
@@ -65,7 +63,7 @@ def test_cached_cosine_matches_numpy_and_sqlite_evidence(db,tmp_path):
         with closing(connect(path)) as c,c:store_vector(c,namespace,'query',digest(['query',query]),q)
     client=Mock();client.settings=settings;client.embed.side_effect=AssertionError('provider forbidden')
     state,docs,rows,_=load_snapshot(db)
-    from rag_consent import document_allowed
+    from security.rag_consent import document_allowed
     eligible=[r for r in rows if document_allowed(db,docs[r['document_id']])]
     scores=cosine_scores(db,namespace,eligible,q,state['checksum'])
     with closing(connect(local)) as c:
@@ -124,21 +122,11 @@ def test_upload_three_formats_originals_pdf_page_and_cancellation(db):
                 projection=client.get(f'/api/documents/{did}/pages/3')
                 assert projection.status_code==200 and len(PdfReader(BytesIO(projection.content)).pages)==1
 
-def test_concurrent_preview_confirm_aba_and_no_reapproval(db):
-    service=DocumentStatusService(db);before=get_document(db,7)
-    p=service.preview(7,False)
-    services=[DocumentStatusService(db),DocumentStatusService(db)]
-    with ThreadPoolExecutor(2) as pool:results=list(pool.map(lambda s:s.confirm(p['preview_id']),services))
-    # The second concurrent confirmation may see the committed pending receipt
-    # while the first request is rebuilding. The status transition is once.
-    assert all(r['status']=='disabled' and not r['enabled'] for r in results)
-    assert not get_document(db,7)['enabled']
-    assert service.info(7)['last_result']['bm25_status']=='ready'
-    restore=service.preview(7,True);service.confirm(restore['preview_id'])
+def test_retired_status_endpoints_preserve_existing_document(db):
+    before=get_document(db,7)
+    with TestClient(create_app(db)) as client:
+        assert client.post('/api/document-states/7/preview',json={'enabled':False}).status_code==410
     assert get_document(db,7)==before
-    with pytest.raises(ImportProblem):service.confirm(p['preview_id'])
-    with closing(connect(db)) as c:
-        assert c.execute('SELECT revision FROM document_status_state WHERE document_id=7').fetchone()[0]==2
 
 def test_cross_format_replace_stale_preview_and_receipt(db):
     service=FileUpdateService(db);before=get_document(db,8)
@@ -162,25 +150,25 @@ def test_website_update_faq_trigger_and_transaction_recovery(db):
     preview=service.check(did)['preview'];result=service.confirm(preview['preview_id'])
     assert result['bm25_status']=='ready'
     with closing(connect(db)) as c:
-        assert c.execute('SELECT review_status FROM faqs WHERE id=?',(fid,)).fetchone()[0]=='pending'
-        assert c.execute('SELECT revision FROM faq_versions WHERE faq_id=?',(fid,)).fetchone()[0]>=2
+        assert c.execute('SELECT review_status FROM faqs WHERE id=?',(fid,)).fetchone()[0]=='reviewed'
     assert UpdateService(db).confirm(preview['preview_id'])==result
     assert '西楼' in get_document(db,did)['body']
 
-def test_injected_faq_failure_rolls_back_status_content_and_receipt(db):
-    service=DocumentStatusService(db);before=get_document(db,1);preview=service.preview(1,False)
+def test_injected_content_failure_rolls_back_original_and_receipt(db):
+    service=FileUpdateService(db);before=get_document(db,7)
+    preview=service.preview(7,'new.txt',b'Isolated replacement fee is 42 yuan.')['preview']
     engine=engine_for(str(db))
     with engine.begin() as c:
         c.exec_driver_sql("CREATE FUNCTION p1_fail_probe() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'isolated injected failure'; END $$")
-        c.exec_driver_sql('CREATE TRIGGER p1_fail_probe BEFORE UPDATE ON faqs FOR EACH ROW EXECUTE FUNCTION p1_fail_probe()')
+        c.exec_driver_sql('CREATE TRIGGER p1_fail_probe BEFORE UPDATE ON documents FOR EACH ROW EXECUTE FUNCTION p1_fail_probe()')
     try:
         with pytest.raises(ImportProblem):service.confirm(preview['preview_id'])
-        assert get_document(db,1)==before
+        assert get_document(db,7)==before
         with closing(connect(db)) as c:
-            assert c.execute('SELECT confirmed_at FROM document_status_previews WHERE preview_id=?',(preview['preview_id'],)).fetchone()[0] is None
+            assert c.execute('SELECT confirmed_at FROM file_update_previews WHERE preview_id=?',(preview['preview_id'],)).fetchone()[0] is None
     finally:
         with engine.begin() as c:
-            c.exec_driver_sql('DROP TRIGGER p1_fail_probe ON faqs');c.exec_driver_sql('DROP FUNCTION p1_fail_probe()')
+            c.exec_driver_sql('DROP TRIGGER p1_fail_probe ON documents');c.exec_driver_sql('DROP FUNCTION p1_fail_probe()')
 
 def test_ledger_concurrency_uncertain_and_restart_continuity(db):
     budget=RagBudget(db,RUN);before=budget.snapshot()
@@ -198,5 +186,5 @@ def test_runtime_api_download_traversal_and_failure_contract(db):
         assert client.get('/api/runtime').json()['storage']['database']==runtime_database(db)['database']
         assert client.get('/api/documents/7/original?path=../bjut.sqlite3').status_code==400
         assert client.get('/api/documents/9999999').status_code==404
-        assert client.get('/api/faqs').status_code==200
+        assert client.get('/api/faqs').status_code==410
         assert client.get('/api/document-status').status_code==200

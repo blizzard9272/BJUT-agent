@@ -1,19 +1,13 @@
-"""Separate bounded original storage from much smaller evidence extraction."""
-from hashlib import sha256
-
-MAX_ORIGINAL_BYTES = 32 * 1024 * 1024
-MAX_PARSE_BYTES = 5 * 1024 * 1024
-PARSE_LIMIT_REASONS = {
-    'asset_pdf_page_limit': 'pdf_page_limit',
-    'asset_sheet_limit': 'sheet_limit',
-    'asset_text_limit': 'text_limit',
-    'asset_image_pixel_limit': 'image_pixel_limit',
-}
-
-
-def original_only_manifest(raw, reason):
-    return {'parser_version': 'p33-assets-original-only-1',
-            'original_sha256': sha256(raw).hexdigest(), 'status': 'original_only',
-            'content_scope': 'unread', 'reason': reason,
-            'body': '', 'blocks': [], 'artifacts': [], 'artifact_sha256': {},
-            'warnings': ['原件已保存，未解析文件内容；只可引用所属通知正文，不能推断附件内的事实。']}
+"""Temporary legacy import proxy; implementation lives in backend/src."""
+from pathlib import Path
+import sys
+source = Path(__file__).resolve().parents[4] / 'backend' / 'src'
+if str(source) in sys.path: sys.path.remove(str(source))
+sys.path.insert(0, str(source))
+import importlib
+module = importlib.import_module('documents.asset_policy')
+if __name__ == '__main__':
+    import runpy
+    runpy.run_module('documents.asset_policy', run_name='__main__')
+else:
+    sys.modules[__name__] = module

@@ -3,12 +3,12 @@ import json,os,time
 from pathlib import Path
 import httpx,pytest
 from sqlalchemy.exc import IntegrityError
-from data_domains import require_egress,space_context,policy
-from local_model import route,snapshot,verify_model,ENDPOINT,MODEL
-from postgres_store import engine_for
-from rag_state import Store,connect
-from rag_budget import RagBudget
-import rag_agent as a
+from security.data_domains import require_egress, space_context, policy
+from integrations.local_model import route, snapshot, verify_model, ENDPOINT, MODEL
+from persistence.postgres_store import engine_for
+from agent.rag_state import Store, connect
+from persistence.rag_budget import RagBudget
+from agent import rag_agent as a
 
 TARGET=os.environ.get('BJUT_P32_TEST_TARGET')
 pytestmark=pytest.mark.skipif(not TARGET,reason='Requires separate P3.2 test PostgreSQL target')
@@ -73,7 +73,7 @@ def test_database_rejects_endpoint_changes(ctx,value):
     assert route(ctx[0])['endpoint']==ENDPOINT
 
 def test_uncertain_no_auto_replay_then_explicit_retry(ctx,native,monkeypatch):
-    import local_model
+    from integrations import local_model
     original=local_model.read_limited
     def timeout(*args):raise httpx.ReadTimeout('explicit fault')
     with monkeypatch.context() as patch:
@@ -98,7 +98,7 @@ def test_redirect_not_followed(ctx,native,monkeypatch):
     assert requests==[ENDPOINT+'/api/tags']
 
 def test_native_multiple_searches_execute_serially(ctx,native,monkeypatch):
-    import local_model
+    from integrations import local_model
     original=local_model.call
     def multiple(*args,**kw):
         msg,finish,usage=original(*args,**kw)
@@ -114,7 +114,7 @@ def test_native_multiple_searches_execute_serially(ctx,native,monkeypatch):
         assert c.execute("SELECT count(*) AS n FROM p2_steps WHERE request_id=%s AND step_key LIKE 'tool:%%'",(ctx[2]['request_id'],)).fetchone()['n']==2
 
 def test_local_pool_raw_autocommit_cannot_bypass_transaction(ctx):
-    from storage import connect as legacy
+    from persistence.storage import connect as legacy
     from contextlib import closing
     with closing(legacy(ctx[0])) as c:c.execute('SELECT 1')
     engine=engine_for(str(ctx[0]))

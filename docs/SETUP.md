@@ -1,84 +1,52 @@
-# 安装与运行
+# 当前工程安装与运行
 
-## 支持范围
+代码根 `D:/SoftwareProjects/BJUT-agent`；F盘只保存管理文档。当前唯一产品使用根frontend与可安装backend/src；不从旧Personal/P/M源码启动。
 
-V0.1.0首先归档已在本机使用的Windows＋WSL个人内测源码。以下“日常启动”适用于已配置好的这台电脑。
+## 当前机器日常入口（2026-11-04）
 
-**新克隆代码不包含数据库、模型权重、私有目标描述、登录态或原资料，也没有经过全新电脑一键部署验收。**不要把缺少这些状态误判成空库，或为了启动而重置原库。跨机器部署应安排独立的初始化/私有恢复任务。
+代码根目录执行 `.\scripts\project.ps1 -Action start/status/stop`（将斜杠分隔的动作替换为一个动作）。默认读取 `var/config/personal.local.json`，实际页面 http://127.0.0.1:8094 。也可通过 `-Config <明确的.local.json>`选择配置。配置不在源码包内，缺失时拒绝；不会初始化空目标来替代原资料。
 
-## 依赖
+本机后端安装 `var/envs/backend-0.1.0-20261104`，状态 `var/state/personal`，前端冻结产物 `var/releases/0.1.0-20261104/frontend-dist`，独立解析安装 `var/tools/document-parser`，PG工具 `var/tools/postgresql`／新集群 `var/infra/postgresql/runtime/cluster`（55433），原模型权重校验复制至 `var/models/ollama`（Windows Ollama 11435，NO_CLOUD=1）。基础Python、Node、Edge和Ollama可执行文件为当前机器现有外部安装。运行配置、当前描述、凭据和身份均显式绑定新路径；不要从历史工具的默认值选择目标。
 
-- Windows PowerShell、Python 3.11环境；Python锁文件见`backend/requirements.lock.txt`。
-- Node.js满足前端`package.json`的engines要求，使用各自`package-lock.json`。
-- 原PostgreSQL 18.4＋pgvector 0.8.2本机集群、对应目标描述和凭据。
-- WSL Ubuntu中的Ollama；既有本机模型和纯本地服务单元。
-- P3.3采集器依赖Playwright及Microsoft Edge；校园网/VPN可用，登录由用户完成。
+start通过 `scripts/ops/local_services.py`核对集群系统标识、路径和进程归属，并验证既有模型摘要，再启动应用；已有不明监听直接拒绝。stop只正常停止已核验应用／采集器，不停止PG或模型。应用日志在 `var/state/personal/runtime/server.log`。基础设施退出／升级需要另行核验，不按端口杀进程。
 
-### 新环境准备源码依赖
+DOC显式配置 `BJUT_DOC_WSL_DISTRIBUTION=BJUT-DOC-Stage1-20261104`，仅该独立guest用于unshare断网Office；关闭systemd/interop自启，默认发行版保持。当前补验结束后已停止该guest，下次DOC请求会只启动指定guest。`parser-check`仅核对解释器依赖，不能替代实际转换证据。具体合成原件摘要、段落／单元格与超时记录见正式迁移交付。
 
-这些命令会下载依赖，应在明确安排新环境部署后执行。本次归档没有执行安装或升级。
+维护备份必须先退出全部相关写入者再运行backup，并补全private/profile/许可/水位/回执/运行配置；asset_backup本身不含全部状态。恢复仅全新名称和目录。回退优先保持当前目标和账本，使用已演练兼容发布；首次启动后不得直接选旧库／旧B0覆盖新状态。完整路径、B0/B1和命令见 [正式迁移交付](maintenance/第一阶段正式迁移收口交付.md)。本轮没有建设新电脑或完整离线安装包。
 
-```powershell
-python -m venv backend\.venv
-.\backend\.venv\Scripts\python.exe -m pip install -r backend\requirements.lock.txt
-npm --prefix frontend ci
-npm --prefix work/P3_Intranet/Personal/frontend ci
-npm --prefix work/P3_Intranet/Personal/portal ci
-```
+## 明确配置
 
-依赖安装不等于数据库和模型初始化。云模型配置仅可从`backend/.env.example`在本机另行准备，已有`.env`不得覆盖；内网个人版不通过填写云Key开放外发。
+以 `configs/deployment.example.json` 为模板自行建立被忽略的 `.local.json`。必须明确已安装解释器BJUT_PYTHON、其实际源码/安装目录BJUT_SOURCE_ROOT、VERSION、frontend/dist、collector根、parser源码根、外部parser安装根及已初始化的个人目标/状态。缺配置或版本/身份不一致拒绝；启动不初始化空库、不切换目标。不要将示例中的路径/端口直接当生产目标。
 
-## 既有本机：P3.3日常启动
-
-从`D:\SoftwareProjects\BJUT-agent`运行：
+开发/隔离示例（先设置自己的BJUT_PYTHON）：
 
 ```powershell
-# 1. 复用并核验原集群；不是初始化或迁移数据库。
-.\backend\.venv\Scripts\python.exe -c "import sys; sys.path.insert(0, 'tools'); from p1_demo import ensure_database; ensure_database(); print('Original PostgreSQL ready')"
-
-# 2. 仅恢复既有纯本地模型单元，不启动P3.2应用。
-.\backend\.venv\Scripts\python.exe -c "import sys; sys.path.insert(0, 'tools'); from ollama_local import ensure_model; ensure_model(); print('Local Ollama ready')"
-
-# 3. 仅启动P3.3应用及其采集器。
-.\work\P3_Intranet\Personal\tools\P33.ps1 start
+./scripts/project.ps1 -Action check-version
+./scripts/project.ps1 -Action build
+./scripts/project.ps1 -Action dev -Config ./configs/isolated.local.json
+./scripts/project.ps1 -Action start -Config ./configs/isolated.local.json
+./scripts/project.ps1 -Action status -Config ./configs/isolated.local.json
+./scripts/project.ps1 -Action stop -Config ./configs/isolated.local.json
+./scripts/project.ps1 -Action setup -CheckOnly -Config ./configs/isolated.local.json
+./scripts/project.ps1 -Action parser-check -Config ./configs/isolated.local.json
+./scripts/project.ps1 -Action test -Arguments @('-q','--tb=short','-rs')
+./scripts/project.ps1 -Action audit
 ```
 
-入口：**http://127.0.0.1:8094/**；门户：`/#portal`；资料管理：`/#materials`。
+Vite开发代理必须显式BJUT_DEV_API_URL，限定回环HTTP；正式静态构建由API同源提供。采集器安装/策略测试用 `npm --prefix services/portal-collector ci --ignore-scripts` 和同前缀 `test`，现有锁不升级。
 
-```powershell
-.\work\P3_Intranet\Personal\tools\P33.ps1 status
-.\work\P3_Intranet\Personal\tools\P33.ps1 stop
-```
+## 新环境与打包
 
-启动后在门户打开专用Edge，由用户登录，再检查连接并更新通知。自动更新默认保持原设置；本次初版整理没有启用它。关闭前端页面不会取消后台整轮任务；停止应用或关闭专用Edge会影响采集，应先取消或等待结束。
+后端新安装通过明确参数：`./scripts/project.ps1 -Action setup -Python <基础解释器> -Environment <全新绝对目录>`。已有环境拒绝覆盖；依赖按现有锁安装，版本检查先于安装。该操作不是生产升级授权；本轮未重装原环境。
 
-P33启动器历史`external_allowed=true`表示“实际禁止外发检查通过”。真实配置以`/api/runtime.external_allowed=false`、`local_model_only=true`为准，避免把检查字段反向解释。
+离线wheel：`./scripts/project.ps1 -Action package -Arguments @('--output','<全新输出目录>')`。根VERSION是发布目标，pyproject版本仍为静态值，必须人工同批更新；check-version/build/setup/package检查两者一致，package核对wheel METADATA，运行时再核对已安装包与前端build-info。不会仅改VERSION便自动重写所有元数据。
 
-### 只修改P3.3前端
+解析主实现位于services/document-parser/src/worker.py，BJUT_PARSER_SOURCE_ROOT是源码根；当前BJUT_PARSER_ROOT绑定var/tools/document-parser中新建的解释器和Office。旧AssetRuntime安装原地保留，未作为当前运行依赖；实际DOC补验范围和限制见正式迁移交付。
 
-```powershell
-npm --prefix work/P3_Intranet/Personal/frontend run build
-```
+## 运维与隔离验收
 
-当前8094读取对应`frontend/dist`，仅页面修改构建后刷新即可。后端/采集器修改需要按既有身份核验流程安排维护重载；不要为页面样式调整关闭用户正在登录的浏览器。
+backup/restore必须明确BJUT_INFRA_ROOT/BJUT_PG_BIN/BJUT_PG_PORT和运行目标；只恢复到全新未占用目标，失败现场保留。通过统一入口的Arguments传入显式--target/--out或--bundle/--name/--home；不得借兼容默认值操作共享集群。
 
-## 保留的公网版
+`./scripts/project.ps1 -Action acceptance -Arguments @('--output','D:/SoftwareProjects/BJUT-agent/backend/tests/_output/stage3-closeout-20261103/<全新目录>')` 调用当前stage3_acceptance，安装清洁快照wheel并创建合成PG/API/浏览器/恢复目标。端口55573/55574/55563/55564占用时拒绝，不停止未知进程。模型/向量/预检为测试替身，真实数据库/文件/来源/生命周期另列。不得把此命令用于生产目录或将Mock当真实模型验收。
 
-```powershell
-.\tools\Rag.ps1 start
-```
-
-入口8092；同脚本支持`status`、`budget`、`stop`。该入口依赖其原有目标和授权配置，可能产生真实云模型/Embedding/网页调用。它不是内网个人版的备用入口。
-
-## 私有状态与备份
-
-以下是本机路径说明，不应纳入Git或源码ZIP：
-
-- `work/P1_PostgreSQL/runtime/`：原PG程序、集群、凭据与日志。
-- `work/P3_Intranet/Personal/runtime/`：个人目标/进程描述；目标实际正文和原件位置由描述文件决定，不推定在源码目录。
-- `work/P3_Intranet/Personal/private/`：登录配置、许可、时间同步游标、基线、journal、来源待办等。
-- 模型权重、账本、历史回执、上传原件和数据库备份。
-
-完整私有备份必须保留数据库、原件、账本、检查点以及`time-sync-progress.json`、`baseline-time-sync-progress.json`、`time-sync-journal.json`、`source-verification-pending.json`的一致状态。登录profile单独私有保管，不随普通源码归档分享。
-
-**本次只制作源码归档，不制作运行中数据库备份，不声称用源码ZIP可以恢复通知或登录态。**私有恢复只允许全新未使用目标；不得覆盖原库或用较旧账本覆盖新状态。
+旧Personal的P33.ps1、app/launcher.py与app/server.py日常代理已改为明确拒绝，原件留存；56份历史脚本未修改／运行。其他P/M历史工具和默认值不属于当前日常链，不用于本机维护。11-03“私有状态不迁／不操作生产”属于已替代的源码阶段边界；11-04按用户明确授权执行了本机维护迁移，完整限制和实际证据以正式迁移交付为准。

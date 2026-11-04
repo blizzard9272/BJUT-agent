@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import patch
 
 import httpx
-from llm_client import BailianClient, ModelError, Settings, MODEL
+from integrations.llm_client import BailianClient, ModelError, Settings, MODEL
 
 
 class ClientTest(unittest.TestCase):
@@ -92,7 +92,7 @@ class ClientTest(unittest.TestCase):
         with TemporaryDirectory(dir=backend/'data') as folder:
             path = Path(folder)/'.env'
             path.write_text('DASHSCOPE_API_KEY=simulated-local\n',encoding='utf-8')
-            with patch('llm_client.ENV_FILE',path),patch.dict('os.environ',{'DASHSCOPE_API_KEY':'simulated-process'},clear=True):
+            with patch('integrations.llm_client.ENV_FILE',path),patch.dict('os.environ',{'DASHSCOPE_API_KEY':'simulated-process'},clear=True):
                 settings = Settings.load()
                 self.assertEqual(settings.api_key,'simulated-process')
             self.assertEqual(path.read_text(encoding='utf-8'),'DASHSCOPE_API_KEY=simulated-local\n')

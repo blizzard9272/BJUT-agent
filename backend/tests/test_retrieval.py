@@ -10,11 +10,10 @@ import unittest
 
 from fastapi.testclient import TestClient
 
-from ingestion import DocumentInput, import_documents
-from main import create_app
-from retrieval import IndexUnavailable, build_index, init_search_schema, search
-from storage import connect
-from faqs import FAQInput, prepare_faqs
+from ingestion.ingestion import DocumentInput, import_documents
+from api.application import create_app
+from retrieval.search import IndexUnavailable, build_index, init_search_schema, search
+from persistence.storage import connect
 
 
 class RetrievalTest(unittest.TestCase):
@@ -101,7 +100,7 @@ class RetrievalTest(unittest.TestCase):
         build_index(self.db)
         self.execute("CREATE TRIGGER fail_chunks BEFORE INSERT ON chunks BEGIN SELECT RAISE(ABORT, 'simulated disk write failure'); END")
         backend = Path(__file__).resolve().parents[1]
-        failed = subprocess.run([sys.executable,'retrieval.py','rebuild','--db',str(self.db)],cwd=backend,capture_output=True,text=True,encoding='utf-8',env={**os.environ, 'PYTHONIOENCODING': 'utf-8'})
+        failed = subprocess.run([sys.executable,'-m','retrieval.search','rebuild','--db',str(self.db)],cwd=self.db.parent,capture_output=True,text=True,encoding='utf-8',env={**os.environ, 'PYTHONIOENCODING': 'utf-8'})
         self.assertEqual(failed.returncode,2)
         self.assertIn('索引重建失败',json.loads(failed.stdout)['error'])
         with self.assertRaises(IndexUnavailable):
@@ -111,14 +110,12 @@ class RetrievalTest(unittest.TestCase):
         self.assertEqual(search('网上报名时间', self.db)['status'], 'ok')
 
     def test_index_failure_does_not_block_independent_reviewed_faqs(self):
-        seed = Path(__file__).resolve().parents[1] / 'seed/official_faqs.json'
-        prepare_faqs([FAQInput.model_validate(r) for r in json.loads(seed.read_text(encoding='utf-8'))],self.db)
         build_index(self.db)
         self.execute("UPDATE retrieval_state SET status='failed'")
         with TestClient(create_app(self.db)) as client:
             self.assertEqual(client.post('/api/search',json={'query':'报名时间'}).status_code,503)
-            self.assertEqual(len(client.get('/api/faqs').json()),2)
-            self.assertEqual(client.get('/api/faqs/1').status_code,200)
+            self.assertEqual(client.get('/api/faqs').status_code,410)
+            self.assertEqual(client.get('/api/faqs/1').status_code,410)
 
     def test_api_validation_and_restart_without_rebuild(self):
         build_index(self.db)

@@ -10,15 +10,15 @@ from unittest.mock import patch, Mock
 from fastapi.testclient import TestClient
 import httpx
 
-from ingestion import import_documents
-from main import create_app
-from retrieval import build_index, search, validate_evidence, IndexUnavailable
-from storage import connect, get_document
-from web_import import ArticleFetcher, extract_article, ImportProblem, ImportService
-from web_update import UpdateService
+from ingestion.ingestion import import_documents
+from api.application import create_app
+from retrieval.search import build_index, search, validate_evidence, IndexUnavailable
+from persistence.storage import connect, get_document
+from ingestion.web_import import ArticleFetcher, extract_article, ImportProblem, ImportService
+from ingestion.web_update import UpdateService
 from test_embedding import FakeEmbedding
-from vector_cache import chunk_key
-from retrieval import prepare_embeddings, load_snapshot
+from retrieval.vector_cache import chunk_key
+from retrieval.search import prepare_embeddings, load_snapshot
 
 URL = 'https://www.bjut.edu.cn/info/1001/update.htm'
 TEXT = '玉兰档案核验办理说明：申请学生应根据通知提交材料，核对课程与对象条件。'
@@ -52,7 +52,7 @@ class UpdateTest(unittest.TestCase):
 
     def test_unchanged_records_only_check_not_success_or_index(self):
         self.fetcher.read.return_value=(URL,html())
-        with patch('web_update.build_index') as build,patch('embedding_client.EmbeddingClient.embed') as embed:
+        with patch('ingestion.web_update.build_index') as build,patch('integrations.embedding_client.EmbeddingClient.embed') as embed:
             self.assertEqual(self.service.check(1)['status'],'unchanged')
             build.assert_not_called();embed.assert_not_called()
         self.assertEqual(self.before,self.business())
@@ -84,7 +84,7 @@ class UpdateTest(unittest.TestCase):
         preview=self.service.check(1)['preview'];key=preview['preview_id']
         self.assertEqual(preview['before']['body'],self.old.body)
         self.assertIn('西楼',preview['after']['body'])
-        self.assertEqual([f['id'] for f in preview['affected_faqs']],[1])
+        self.assertEqual(preview['affected_faqs'],[])
         self.assertEqual(self.before,self.business())
         self.fetcher.read.side_effect=AssertionError('confirm must not fetch')
         result=self.service.confirm(key)
@@ -95,8 +95,8 @@ class UpdateTest(unittest.TestCase):
         self.assertEqual(doc['collected_at'],self.before['documents'][0]['collected_at'])
         now=self.business()
         self.assertEqual(now['documents'][1],self.before['documents'][1])
-        self.assertEqual(now['faqs'][0]['review_status'],'pending')
-        self.assertIsNone(now['faqs'][0]['reviewed_at'])
+        self.assertEqual(now['faqs'],self.before['faqs'])
+
         self.assertEqual(now['faqs'][1],self.before['faqs'][1])
         self.assertEqual(now['faq_sources'],self.before['faq_sources'])
         self.assertTrue(self.service.info(1)['updated_at'])
@@ -104,7 +104,7 @@ class UpdateTest(unittest.TestCase):
     def test_transaction_rolls_back_body_and_receipt_when_faq_write_fails(self):
         key=self.preview()
         with closing(connect(self.db)) as c,c:
-            c.execute("CREATE TRIGGER reject_pending BEFORE UPDATE ON faqs BEGIN SELECT RAISE(ABORT,'injected'); END")
+            c.execute("CREATE TRIGGER reject_pending BEFORE UPDATE ON documents BEGIN SELECT RAISE(ABORT,'injected'); END")
         with self.assertRaises(Exception):self.service.confirm(key)
         self.assertEqual(self.before,self.business())
         with closing(connect(self.db)) as c:self.assertIsNone(c.execute('SELECT confirmed_at FROM web_update_previews WHERE preview_id=?',(key,)).fetchone()[0])
@@ -192,13 +192,13 @@ class UpdateTest(unittest.TestCase):
 
     def test_api_pause_faq_and_reject_file_update(self):
         with TestClient(create_app(self.db,update_service=self.service)) as client:
-            self.assertEqual(len(client.get('/api/faqs').json()),2)
+            self.assertEqual(client.get('/api/faqs').status_code,410)
             check=client.post('/api/document-updates/documents/1/check');self.assertEqual(check.status_code,200)
             key=check.json()['preview']['preview_id']
             self.assertEqual(client.post(f'/api/document-updates/previews/{key}/confirm').status_code,200)
-            self.assertEqual(client.get('/api/faqs/1').status_code,409)
-            self.assertEqual([f['id'] for f in client.get('/api/faqs').json()],[2])
-            self.assertEqual(client.get('/api/faqs/2').status_code,200)
+            self.assertEqual(client.get('/api/faqs/1').status_code,410)
+            self.assertEqual(client.get('/api/faqs').status_code,410)
+            self.assertEqual(client.get('/api/faqs/2').status_code,410)
             self.assertEqual(client.get('/api/document-updates/documents/1').status_code,200)
             self.assertEqual(client.post('/api/document-updates/documents/999/check').status_code,404)
 
@@ -219,9 +219,8 @@ class UpdateTest(unittest.TestCase):
     def test_changed_faq_impact_requires_new_preview(self):
         key=self.preview()
         with closing(connect(self.db)) as c,c:c.execute("UPDATE faqs SET question='新问题' WHERE id=1")
-        with self.assertRaises(ImportProblem) as e:self.service.confirm(key)
-        self.assertEqual(e.exception.code,'stale_preview')
-        self.assertEqual(get_document(self.db,1)['body'],self.old.body)
+        self.assertEqual(self.service.confirm(key)['bm25_status'],'ready')
+        self.assertNotEqual(get_document(self.db,1)['body'],self.old.body)
 
     def test_semantic_failure_degrades_bm25_and_retry_reuses_other_vectors(self):
         fake=FakeEmbedding();build_index(self.db,embedding_client=fake)
@@ -275,7 +274,7 @@ class UpdateTest(unittest.TestCase):
     def test_failure_after_success_keeps_success_stamp_and_no_more_embeddings(self):
         self.service.confirm(self.preview());updated=self.service.info(1)['updated_at'];before=self.business()
         self.fetcher.read.return_value=(URL,b'<html>unsupported</html>')
-        with patch('embedding_client.EmbeddingClient.embed') as embed:
+        with patch('integrations.embedding_client.EmbeddingClient.embed') as embed:
             with self.assertRaises(ImportProblem):self.service.check(1)
             embed.assert_not_called()
         self.assertEqual(before,self.business());self.assertEqual(updated,self.service.info(1)['updated_at'])

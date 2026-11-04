@@ -10,22 +10,21 @@ from uuid import uuid4
 import httpx,pytest
 from fastapi.testclient import TestClient
 from langgraph.checkpoint.postgres import PostgresSaver
-import rag_agent as a
-from data_domains import (space_context,policy,stamp,require_egress,DomainDenied,
-                          public_url,initialize_space)
-from embedding_client import EmbeddingClient,EmbeddingSettings
-from file_import import FileImportService
-from file_documents import read_original
-from llm_client import BailianClient,Settings,ModelError
-from main import create_app
-from postgres_store import engine_for
-from rag_budget import RagBudget
-from rag_state import Store,connect
-from rag_graph import validate_sources,new_state,Workflow
-from retrieval import search,prepare_embeddings,validate_evidence,IndexUnavailable
-from storage import get_document,list_documents
-from vector_cache import sync_index,semantic_scores
-from web_import import ImportService,ArticleFetcher,ImportProblem,public_addresses
+from agent import rag_agent as a
+from security.data_domains import space_context, policy, stamp, require_egress, DomainDenied, public_url, initialize_space
+from integrations.embedding_client import EmbeddingClient, EmbeddingSettings
+from ingestion.file_import import FileImportService
+from documents.file_documents import read_original
+from integrations.llm_client import BailianClient, Settings, ModelError
+from api.application import create_app
+from persistence.postgres_store import engine_for
+from persistence.rag_budget import RagBudget
+from agent.rag_state import Store, connect
+from agent.rag_graph import validate_sources, new_state, Workflow
+from retrieval.search import search, prepare_embeddings, validate_evidence, IndexUnavailable
+from persistence.storage import get_document, list_documents, connect as storage_connect
+from retrieval.vector_cache import sync_index, semantic_scores
+from ingestion.web_import import ImportService, ArticleFetcher, ImportProblem, public_addresses
 
 TARGETS=os.environ.get('BJUT_P31_TARGETS')
 pytestmark=pytest.mark.skipif(not TARGETS,reason='Requires isolated P3.1 PostgreSQL copies')
@@ -169,15 +168,15 @@ def test_all_real_egress_entrypoints_block_without_key_or_switch_dependency(spac
 
 def test_legacy_generator_direct_reservation_and_consent_cannot_bypass(spaces,observe):
     db=spaces['internal'];before=count(db,'rag_requests')
-    from qa import ask as legacy_ask
-    from rag_consent import set_consent,document_allowed
+    from agent.qa import ask as legacy_ask
+    from security.rag_consent import set_consent, document_allowed
     doc=get_document(db,1000000000)
     for function in [lambda:legacy_ask('紫藤',db),lambda:set_consent(db,doc['id'],doc['content_fingerprint'],True),
                      lambda:RagBudget(db,RUN).reserve('model','function_call')]:
         with pytest.raises(DomainDenied):function()
     with space_context(db),pytest.raises(DomainDenied):BailianClient(Settings(api_key='FAKE')).generate([])
     with space_context(db),pytest.raises(DomainDenied):public_addresses('www.bjut.edu.cn')
-    with closing(__import__('storage').connect(db)) as c,c:
+    with closing(storage_connect(db)) as c,c:
         c.execute('INSERT INTO rag_external_approvals VALUES(?,?,?,?,?) ON CONFLICT(document_id) DO UPDATE SET allowed=1',
                   (doc['id'],doc['content_fingerprint'],0,1,'synthetic'))
     assert not document_allowed(db,doc)
@@ -224,11 +223,10 @@ def test_forged_scope_grant_origin_and_unmarked_upload(spaces,observe):
     assert not observe[0]
 
 
-def test_internal_upload_cancel_confirm_replace_disable_restore(spaces,observe):
+def test_internal_upload_cancel_confirm_replace_retired_status(spaces,observe):
     db=spaces['internal'];title='【模拟通知】上传替换独立测试'
     body='【模拟通知】非学校实际政策。\n\n紫藤独立测试编号SIM3199。'
-    from file_update import FileUpdateService
-    from document_status import DocumentStatusService
+    from ingestion.file_update import FileUpdateService
     with space_context(db):
         files=FileImportService(db);before=len(list_documents(db))
         preview=files.preview('模拟.txt',body.encode(),title);files.cancel(preview['preview_id'])
@@ -237,9 +235,8 @@ def test_internal_upload_cancel_confirm_replace_disable_restore(spaces,observe):
         ident=saved['document_id'];assert FileImportService(db).confirm(preview['preview_id'])['document_id']==ident
         replace=FileUpdateService(db);check=replace.preview(ident,'模拟.md',(body+'\n\n模拟新版本SIM3200。').encode(),title)
         assert replace.confirm(check['preview']['preview_id'])['document_id']==ident
-        statuses=DocumentStatusService(db)
-        disabled=statuses.preview(ident,False);statuses.confirm(disabled['preview_id'])
-        restored=statuses.preview(ident,True);statuses.confirm(restored['preview_id'])
+        with TestClient(create_app(db)) as client:
+            assert client.post(f'/api/document-states/{ident}/preview',json={'enabled':False}).status_code==410
         assert get_document(db,ident)['enabled']
     assert not observe[0]
 

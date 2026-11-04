@@ -1,19 +1,12 @@
-"""Explicit P2 upgrade, including the PostgreSQL checkpointer's own migrations."""
-import argparse,json,sys
+"""Legacy operations proxy. Configure and install the new project before use."""
 from pathlib import Path
-ROOT=Path(__file__).resolve().parents[1]
-sys.path[:0]=[str(ROOT/'backend'),str(ROOT/'tools')]
-from p1_database import migrate_schema,runtime_database,write_json,assert_target_ready
-from rag_state import setup
-
-def upgrade(target):
-    from demo import exclusive
-    assert_target_ready(target)
-    with exclusive(target.parent/'.in-use.lock'):
-        migrate_schema(target)
-        setup(target)
-    return runtime_database(target)
-
+import sys, runpy, importlib.util
+ops=Path(__file__).resolve().parents[1]/'scripts/ops'
+sys.path.insert(0,str(ops))
 if __name__=='__main__':
-    parser=argparse.ArgumentParser();parser.add_argument('action',choices=['upgrade']);parser.add_argument('--target',type=Path,required=True)
-    args=parser.parse_args();print(json.dumps(upgrade(args.target),ensure_ascii=False))
+    runpy.run_path(str(ops/'p2_database.py'),run_name='__main__')
+else:
+    spec=importlib.util.spec_from_file_location(__name__,ops/'p2_database.py')
+    module=importlib.util.module_from_spec(spec)
+    sys.modules[__name__]=module
+    spec.loader.exec_module(module)

@@ -1,38 +1,12 @@
-"""Explicit P3.1 migration and server space initialization (no model deployment)."""
-import argparse
-import json
-import sys
+"""Legacy operations proxy. Configure and install the new project before use."""
 from pathlib import Path
-
-ROOT=Path(__file__).resolve().parents[1]
-sys.path[:0]=[str(ROOT/'backend'),str(ROOT/'tools')]
-
-
-def upgrade(target,domain):
-    from demo import exclusive
-    from p1_database import assert_target_ready,configuration,write_json
-    from alembic.config import Config
-    from alembic import command
-    from rag_state import setup
-    from data_domains import initialize_space
-    target=Path(target).resolve()
-    assert_target_ready(target)
-    with exclusive(target.parent/'.in-use.lock'):
-        cfg=Config()
-        cfg.set_main_option('script_location',str(ROOT/'backend/migrations'))
-        cfg.attributes['database_url']=configuration(target)['url']
-        command.upgrade(cfg,'p3_0003')
-        setup(target)
-        value=initialize_space(target,domain)
-        descriptor=json.loads(target.read_text('utf-8'))
-        descriptor.update(data_domain=value['data_domain'],space_id=value['space_id'])
-        write_json(target,descriptor)
-    return value
-
-
+import sys, runpy, importlib.util
+ops=Path(__file__).resolve().parents[1]/'scripts/ops'
+sys.path.insert(0,str(ops))
 if __name__=='__main__':
-    parser=argparse.ArgumentParser()
-    parser.add_argument('--target',type=Path,required=True)
-    parser.add_argument('--domain',choices=['public','internal_simulated'],required=True)
-    args=parser.parse_args()
-    print(json.dumps(upgrade(args.target,args.domain),ensure_ascii=False,default=str))
+    runpy.run_path(str(ops/'p3_database.py'),run_name='__main__')
+else:
+    spec=importlib.util.spec_from_file_location(__name__,ops/'p3_database.py')
+    module=importlib.util.module_from_spec(spec)
+    sys.modules[__name__]=module
+    spec.loader.exec_module(module)

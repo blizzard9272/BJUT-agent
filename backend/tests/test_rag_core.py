@@ -2,16 +2,16 @@ from pathlib import Path
 from decimal import Decimal
 import os, shutil, tempfile
 
-import rag_budget
-from rag_budget import initialize, RagBudget, BudgetError
+from persistence import rag_budget
+from persistence.rag_budget import initialize, RagBudget, BudgetError
 import json
 from types import SimpleNamespace
 
-import rag_agent
-from llm_client import ModelError
-from rag_agent import _compact_citations, _document_lookup_request, _explicit_web_request, _firecrawl_query, _local_subqueries, _multi_document_request, _official_url, _official_markdown_links, _page_year, _requested_pdf_page, _valid_official_page, _parse_json, _strip_inline_citation_markers
-from rag_consent import document_allowed, init_schema, set_consent
-from storage import get_document
+from agent import rag_agent
+from integrations.llm_client import ModelError
+from agent.rag_agent import _compact_citations, _document_lookup_request, _explicit_web_request, _firecrawl_query, _local_subqueries, _multi_document_request, _official_url, _official_markdown_links, _page_year, _requested_pdf_page, _valid_official_page, _parse_json, _strip_inline_citation_markers
+from security.rag_consent import document_allowed, init_schema, set_consent
+from persistence.storage import get_document
 
 
 def test_budget_survives_reopening_and_settles_actual_cost(tmp_path, monkeypatch):

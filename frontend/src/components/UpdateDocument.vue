@@ -29,12 +29,12 @@ function dateTime(value) {
 }
 function validPreview(value) {
   return value && /^[a-f0-9]{32}$/.test(value.preview_id) && value.document_id === props.document.id
-    && Number.isFinite(Date.parse(value.expires_at)) && Array.isArray(value.warnings) && Array.isArray(value.affected_faqs)
+    && Number.isFinite(Date.parse(value.expires_at)) && Array.isArray(value.warnings)
     && [value.before, value.after].every(v => v && v.title && typeof v.body === 'string' && v.body
       && documentUrl(v.url) === documentUrl(props.document.url) && /^[a-f0-9]{64}$/.test(v.content_fingerprint))
 }
 function validResult(value) {
-  return value && value.document_id === props.document.id && value.message && Array.isArray(value.affected_faq_ids)
+  return value && value.document_id === props.document.id && value.message
     && ['updated', 'updated_semantic_degraded', 'updated_index_failed', 'updated_index_pending'].includes(value.status)
     && ['ready', 'failed', 'pending'].includes(value.bm25_status) && ['ready', 'degraded', 'disabled', 'pending'].includes(value.semantic_status)
 }
@@ -60,7 +60,7 @@ async function request(action, path, method = 'POST') {
 async function loadInfo() {
   const data = await request('info', `documents/${props.document.id}`, 'GET')
   if (!data) return
-  if (data.document_id !== props.document.id || !Array.isArray(data.affected_faqs)
+  if (data.document_id !== props.document.id
       || (data.pending_preview && !validPreview(data.pending_preview)) || (data.last_result && !validResult(data.last_result))) {
     error.value = '更新记录格式异常，请重试读取。'; return
   }
@@ -98,7 +98,7 @@ async function cancel() {
   if (!preview.value || busy.value || uncertain.value) return
   const data = await request('cancel', `previews/${preview.value.preview_id}`, 'DELETE')
   if (data) {
-    preview.value = null; feedback.value = '已保留当前版本，正文、索引与标准问答均未改变。'
+    preview.value = null; feedback.value = '已保留当前版本，正文与索引均未改变。'
     await loadInfo()
   }
 }
@@ -138,11 +138,11 @@ onBeforeUnmount(() => { version++; searchVersion++; controller?.abort(); searchC
         <article v-for="(value, label) in { '当前已收录版本': preview.before, '本次读取版本': preview.after }" :key="label" class="panel update-version"><h4>{{ label }}</h4><dl class="material-metadata"><div><dt>标题</dt><dd :class="{ 'update-changed': preview.before.title !== preview.after.title }">{{ value.title }}</dd></div><div><dt>发布日期</dt><dd :class="{ 'update-changed': preview.before.published_at !== preview.after.published_at }">{{ value.published_at || '未提供' }}</dd></div></dl><p class="muted">{{ value.body.length }} 字符{{ preview.before.body === preview.after.body ? ' · 正文未变' : ' · 正文有变化' }}</p><div class="preview-box update-body" tabindex="0" :aria-label="label + '正文'">{{ value.body }}</div></article>
       </div>
       <div v-for="warning in preview.warnings" :key="warning" class="notice warning update-notice"><p>{{ warning }}</p></div>
-      <section class="notice warning update-notice"><div><strong>关联标准问答影响：{{ preview.affected_faqs.length }} 条</strong><p>确认后关联标准答案暂停，变为待复核；本次不会重新批准答案。</p><ul v-if="preview.affected_faqs.length"><li v-for="faq in preview.affected_faqs" :key="faq.id">{{ faq.question }}（{{ faq.review_status === 'pending' ? '已待复核' : '确认后待复核' }}）</li></ul><p v-else>当前没有关联标准问答。</p></div></section>
+
       <div class="form-footer"><button type="button" class="btn" :disabled="Boolean(busy) || uncertain" @click="cancel">保留当前版本</button><button type="button" class="btn primary" :disabled="Boolean(busy)" @click="confirm">{{ uncertain ? '重试同一确认' : '确认更新' }}</button></div>
     </section>
     <section v-if="result" class="update-result" aria-label="更新结果">
-      <div class="notice update-notice" :class="result.bm25_status !== 'ready' || result.semantic_status === 'degraded' ? 'warning' : 'success'" role="status"><div><strong>{{ result.bm25_status === 'ready' ? '资料已更新' : '资料已保存，检索暂不可用' }}</strong><p>{{ result.message }}</p><p>关键词索引：{{ result.bm25_status === 'ready' ? '已就绪' : result.bm25_status === 'failed' ? '失败，已暂停检索' : '尚未完成' }} · 语义索引：{{ { ready: '已就绪', disabled: '未启用', degraded: '暂不可用，已降级', pending: '尚未完成' }[result.semantic_status] }}</p><p>受影响标准问答：{{ result.affected_faq_ids.length }} 条，保持待复核。</p><button v-if="needsIndex" type="button" class="btn" :disabled="Boolean(busy)" @click="retryIndex">{{ result.bm25_status === 'ready' ? '重试语义索引' : '重试建立索引' }}</button></div></div>
+      <div class="notice update-notice" :class="result.bm25_status !== 'ready' || result.semantic_status === 'degraded' ? 'warning' : 'success'" role="status"><div><strong>{{ result.bm25_status === 'ready' ? '资料已更新' : '资料已保存，检索暂不可用' }}</strong><p>{{ result.message }}</p><p>关键词索引：{{ result.bm25_status === 'ready' ? '已就绪' : result.bm25_status === 'failed' ? '失败，已暂停检索' : '尚未完成' }} · 语义索引：{{ { ready: '已就绪', disabled: '未启用', degraded: '暂不可用，已降级', pending: '尚未完成' }[result.semantic_status] }}</p><button v-if="needsIndex" type="button" class="btn" :disabled="Boolean(busy)" @click="retryIndex">{{ result.bm25_status === 'ready' ? '重试语义索引' : '重试建立索引' }}</button></div></div>
       <section v-if="result.bm25_status === 'ready'" class="panel import-search"><h3>核对新依据</h3><p class="muted">检索保存后的正文，不生成回答。</p><form class="row" @submit.prevent="verifySearch"><label class="field" for="update-search"><span>检索关键词</span><input id="update-search" v-model="query" maxlength="1000" required></label><button type="submit" class="btn" :disabled="searching || !query.trim()">{{ searching ? '检索中…' : '检索资料' }}</button></form><p v-if="searchError" role="alert">{{ searchError }}</p><div v-if="evidence"><p role="status">{{ evidence.message }}</p><article v-for="hit in evidence.hits" :key="hit.chunk_id" class="source-card"><h4>{{ hit.title }}{{ hit.document_id === document.id ? ' · 本篇资料' : '' }}</h4><p class="source-meta">{{ hit.locator }}</p><p v-if="hit.context" class="source-meta">所属上文：{{ hit.context }}</p><p class="faq-excerpt">{{ hit.excerpt }}</p></article></div></section>
     </section>
   </section>

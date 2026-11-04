@@ -1,16 +1,2 @@
-param(
-    [ValidateSet('start', 'status', 'stop')]
-    [string]$Action = 'status'
-)
-
-$projectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..\..\..')).Path
-$python = Join-Path $projectRoot 'backend\.venv\Scripts\python.exe'
-$launcher = Join-Path $PSScriptRoot '..\app\launcher.py'
-if (-not (Test-Path -LiteralPath $python -PathType Leaf)) {
-    throw 'BJUT-agent Python runtime is unavailable.'
-}
-if (-not (Test-Path -LiteralPath $launcher -PathType Leaf)) {
-    throw 'P3.3 launcher is unavailable.'
-}
-& $python $launcher $Action
-exit $LASTEXITCODE
+param([ValidateSet('start','status','stop')][string]$Action='status')
+throw 'Legacy P33 entry retired. Use D:/SoftwareProjects/BJUT-agent/scripts/project.ps1 -Action start/status/stop with var/config/personal.local.json.'

@@ -7,14 +7,14 @@ from unittest.mock import patch
 import hashlib,json,unittest
 
 from fastapi.testclient import TestClient
-from file_import import FileImportService
-from file_documents import MAX_FILE_BYTES, read_original
-from main import create_app
-from retrieval import IndexUnavailable,build_index,search
-from storage import connect,get_document,init_db,list_documents
-from web_import import ImportProblem
-from qa import ask
-from llm_client import ModelReply
+from ingestion.file_import import FileImportService
+from documents.file_documents import MAX_FILE_BYTES, read_original
+from api.application import create_app
+from retrieval.search import IndexUnavailable, build_index, search
+from persistence.storage import connect, get_document, init_db, list_documents
+from ingestion.web_import import ImportProblem
+from agent.qa import ask
+from integrations.llm_client import ModelReply
 
 TEXT='公开资料上传验收说明\n\n文献核验室开放时间为每周三下午，读者应携带校园卡到文献核验室核对公开资料。\n\n文献核验室提供资料目录查询与原件核对服务。'
 RAW=TEXT.encode('utf-8')
@@ -99,7 +99,7 @@ class FileImportTest(unittest.TestCase):
 
     def test_original_write_failure_rolls_back_and_allows_retry(self):
         p=self.service.preview('资料.txt',RAW,'公开资料')
-        with patch('file_import.write_original',side_effect=OSError('injected')):
+        with patch('ingestion.file_import.write_original',side_effect=OSError('injected')):
             with self.assertRaises(ImportProblem):self.service.confirm(p['preview_id'])
         self.assertEqual(list_documents(self.db),[])
         self.assertEqual(self.service.confirm(p['preview_id'])['status'],'saved')

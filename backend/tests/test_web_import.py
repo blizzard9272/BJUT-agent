@@ -10,11 +10,11 @@ from unittest.mock import patch, MagicMock
 from fastapi.testclient import TestClient
 import httpx
 
-from ingestion import import_documents
-from main import create_app
-from retrieval import build_index, search, IndexUnavailable
-from storage import connect, get_document, init_db, list_documents
-from web_import import ArticleFetcher, ImportProblem, ImportService, MAX_BYTES, extract_article, article_url, public_addresses
+from ingestion.ingestion import import_documents
+from api.application import create_app
+from retrieval.search import build_index, search, IndexUnavailable
+from persistence.storage import connect, get_document, init_db, list_documents
+from ingestion.web_import import ArticleFetcher, ImportProblem, ImportService, MAX_BYTES, extract_article, article_url, public_addresses
 
 URL = 'https://graduate.bjut.edu.cn/info/1110/2772.htm'
 TEXT = '提前修读研究生课程报名，申请学生应根据通知要求提交报名材料，核对课程、时间与对象条件。报名事项由学院核对，具体安排请查看学校原文。'
@@ -218,7 +218,7 @@ class WebImportTest(unittest.TestCase):
         resolver=MagicMock();resolver.resolve.side_effect=resolve
         response=httpx.Response(200,json={'Answer':[{'type':1,'data':'8.8.8.8'}]},request=httpx.Request('GET','https://dns.alidns.com/resolve'))
         client=MagicMock();client.stream.return_value.__enter__.return_value=response
-        with patch('web_import.dns.resolver.Resolver',return_value=resolver),patch('web_import.httpx.Client') as factory:
+        with patch('ingestion.web_import.dns.resolver.Resolver',return_value=resolver),patch('ingestion.web_import.httpx.Client') as factory:
             factory.return_value.__enter__.return_value=client
             self.assertEqual(public_addresses('graduate.bjut.edu.cn')[0],'8.8.8.8')
         args,kwargs=client.stream.call_args

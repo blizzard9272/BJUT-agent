@@ -8,9 +8,9 @@ import unittest
 
 from fastapi.testclient import TestClient
 
-from ingestion import DocumentInput, import_documents
-from main import create_app
-from storage import DocumentConflict, get_document, init_db, list_documents
+from ingestion.ingestion import DocumentInput, import_documents
+from api.application import create_app
+from persistence.storage import DocumentConflict, get_document, init_db, list_documents
 
 
 class DocumentsTest(unittest.TestCase):

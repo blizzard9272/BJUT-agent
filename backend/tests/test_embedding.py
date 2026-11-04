@@ -13,14 +13,14 @@ import httpx
 import numpy as np
 from fastapi.testclient import TestClient
 
-from embedding_client import EmbeddingClient,EmbeddingSettings,EmbeddingError,EmbeddingReply,unit_vector
-from ingestion import DocumentInput,import_documents
-from retrieval import build_index,search,prepare_embeddings,load_snapshot,validate_evidence,semantic_relevant,IndexUnavailable
-from vector_cache import chunk_key,sync_index
-from llm_client import ModelReply
-from qa import ask
-from main import create_app
-from storage import connect
+from integrations.embedding_client import EmbeddingClient, EmbeddingSettings, EmbeddingError, EmbeddingReply, unit_vector
+from ingestion.ingestion import DocumentInput, import_documents
+from retrieval.search import build_index, search, prepare_embeddings, load_snapshot, validate_evidence, semantic_relevant, IndexUnavailable
+from retrieval.vector_cache import chunk_key, sync_index
+from integrations.llm_client import ModelReply
+from agent.qa import ask
+from api.application import create_app
+from persistence.storage import connect
 
 
 class ClientTest(unittest.TestCase):
@@ -75,7 +75,7 @@ class ClientTest(unittest.TestCase):
     def test_dotenv_and_process_precedence_without_interpolation(self):
         with TemporaryDirectory(dir=Path(__file__).resolve().parents[1]/'data') as temp:
             env=Path(temp)/'.env';env.write_text('BJUT_EMBEDDING_ENABLED=true\nDASHSCOPE_API_KEY=fixture-local\nBJUT_EMBEDDING_DIMENSIONS=256\n','utf-8')
-            with patch('embedding_client.ENV_FILE',env),patch.dict('os.environ',{'BJUT_EMBEDDING_DIMENSIONS':'64','BJUT_EMBEDDING_API_KEY':'fixture-dedicated'},clear=True):
+            with patch('integrations.embedding_client.ENV_FILE',env),patch.dict('os.environ',{'BJUT_EMBEDDING_DIMENSIONS':'64','BJUT_EMBEDDING_API_KEY':'fixture-dedicated'},clear=True):
                 settings=EmbeddingSettings.load();settings.validate()
                 self.assertEqual(settings.dimensions,64);self.assertEqual(settings.api_key,'fixture-dedicated')
 
@@ -180,18 +180,15 @@ class HybridTest(unittest.TestCase):
             def generate(inner,messages):
                 self.fake.failure='embedding_timeout'
                 return ModelReply(json.dumps({'paragraphs':[{'text':'模拟日期答复','source_ids':[1]}],'unknowns':[]}),{},'fixture')
-        with patch('retrieval.EmbeddingClient',return_value=self.fake),patch('vector_cache.EmbeddingClient',return_value=self.fake):
+        with patch('retrieval.search.EmbeddingClient',return_value=self.fake),patch('retrieval.vector_cache.EmbeddingClient',return_value=self.fake):
             r=ask('1105报考点网上报名时间',self.db,Model())
         self.assertEqual(r['status'],'ok');self.assertEqual(sum(kind=='query' for kind,_ in self.fake.calls),1)
         validate_evidence(r['retrieval'],self.db)
 
     def test_faq_does_not_touch_embeddings_even_when_enabled(self):
-        from faqs import FAQInput,prepare_faqs
-        seed=Path(__file__).resolve().parents[1]/'seed/official_faqs.json'
-        prepare_faqs([FAQInput.model_validate(d) for d in json.loads(seed.read_text('utf-8'))],self.db)
-        with patch('embedding_client.EmbeddingClient.embed',side_effect=AssertionError('forbidden')):
+        with patch('integrations.embedding_client.EmbeddingClient.embed',side_effect=AssertionError('forbidden')):
             with TestClient(create_app(self.db)) as client:
-                self.assertEqual(client.get('/api/faqs/1').status_code,200)
+                self.assertEqual(client.get('/api/faqs/1').status_code,410)
 
     def test_rebuild_sql_failure_blocks_old_index_even_with_valid_vectors(self):
         self.execute("CREATE TRIGGER fail BEFORE INSERT ON chunks BEGIN SELECT RAISE(ABORT,'fixture'); END")
@@ -201,7 +198,7 @@ class HybridTest(unittest.TestCase):
         self.assertTrue(search('1105报考点网上报名时间',self.db,embedding_client=self.fake)['hits'])
 
     def test_existing_web_import_confirm_builds_semantic_index(self):
-        from web_import import ImportService,ArticleFetcher
+        from ingestion.web_import import ImportService, ArticleFetcher
         html='<html><head><title>公开资料核验通知</title></head><body><article><h1>公开资料核验通知</h1><p>紫杉资料核验用于验证官网导入确认后，关键词和语义索引一起建立并保留真实来源正文。此为隔离测试内容。请逐段核对资料正文与来源信息，索引成功并不等于现实学校发布了测试通知，也不证明实际向量模型的检索效果。</p></article></body></html>'
         fetcher=ArticleFetcher(transport=httpx.MockTransport(lambda r:httpx.Response(200,headers={'content-type':'text/html'},stream=httpx.ByteStream(html.encode()))),resolver=lambda host:['8.8.8.8'],min_interval=0)
         service=ImportService(self.db,fetcher=fetcher,index_builder=lambda db:build_index(db,embedding_client=self.fake))
@@ -221,9 +218,9 @@ class HybridTest(unittest.TestCase):
         self.assertFalse(semantic_relevant('白鹭宿舍空调电费',row,{'title':'文字核验'},0.99,0.55,{'白鹭'}))
 
     def test_text_markdown_pdf_confirm_failure_recovery_keeps_originals_and_pages(self):
-        from file_import import FileImportService
-        from storage import get_document
-        from file_documents import read_original
+        from ingestion.file_import import FileImportService
+        from persistence.storage import get_document
+        from documents.file_documents import read_original
         service=FileImportService(self.db,index_builder=lambda db:build_index(db,embedding_client=self.fake))
         for name,raw,word,page in [('fixture.txt','紫杉档案核验用于上传资料的索引和原件测试。'.encode(),'紫杉',None),
                                    ('fixture.md','# 枫杨说明\n\n枫杨目录核验用于Markdown纯文本原件与索引测试。'.encode(),'枫杨',None),

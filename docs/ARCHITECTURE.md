@@ -1,44 +1,25 @@
-# 架构与源码地图
+# 当前产品源码与边界
 
-## 两个独立应用入口
+```text
+backend/src/main.py       个人产品组合与显式部署配置
+backend/src/agent/        图、检索规划、证据与回答保护
+backend/src/api/          资料/问答/会话/门户/附件接口
+backend/src/persistence/  PG、历史表/回执与版本存储
+backend/src/documents/    文件/PDF/附件协议；只读历史可用性目录
+backend/src/ingestion/    导入、更新/换版、门户增量与恢复
+backend/src/retrieval/    关键词/向量融合与来源校验
+backend/src/parsing/      独立worker适配
+backend/src/core/         路径、版本、进程身份和启动
+backend/src/security/    资料域、外发和原件保护
+frontend/                唯一Vue页面
+services/portal-collector/src/  精确目的地与独立浏览器进程
+services/document-parser/src/  离线格式提取唯一实现
+scripts/{dev,setup,ops,release}/ 工程操作
+configs/                 只提交部署示例，不提交真实配置
+```
 
-|入口|用途|模型与检索|
-|---|---|---|
-|8094|P3.3内网个人版，主要试用入口|本机Ollama原生工具调用、LangGraph、BM25＋本地向量的文档融合；有界补读短文全文/长文相关完整章节，再核对回答与来源；内部资料禁止云端补查|
-|8092|P2公网资料RAG，保留的独立应用|LangGraph/LangChain、BM25＋text-embedding-v4/1024维向量、受控公开网页工具|
+用户问题→有界会话上下文→本地证据检索/补读→本机模型（隔离自检用替身）→逐条版本/指纹/来源校验→答案与出处持久化。门户仍独立增量水位与断点，正常问答不自动采集；附件保留父通知、原件SHA、版本、页/表格/图片定位及仅原件边界。
 
-二者复用`backend/`公共业务代码，分别使用自己的数据目标、页面和运行配置。P3.3尚未合并到8092。个人域使用本地`qwen3-embedding:0.6b`的1024维向量与独立缓存namespace，CPU重排暂未启用；不调用云端Embedding。当前链路、读取边界及验证限制见[问答维护说明](maintenance/p33-grounded-qa.md)。
+FAQ产品实现、默认答案、维护/复核接口和页面已移除，旧URL明确410；历史FAQ及相关表/revision不删除，更新/换版不再写它们。document_status模块仅保留历史状态表兼容及只读资料版本目录，不再提供状态变更服务；原enabled=false仍退出检索/下载/来源，不能通过旧接口恢复。status_revision、内容revision、父子绑定、原件摘要和来源失效保护保留。
 
-## 主要流程
-
-1. **资料进入**：上传文件解析；或专用Edge获取允许范围内的通知，提取文字正文和来源元数据。
-2. **持久保存**：独立PostgreSQL目标保存正文、来源、版本、索引状态和账本；原件保存在本机私有目录。
-3. **更新同步**：固定历史基线、增量水位、分页游标和逐条回执分开保存；来源身份去重，有变化时保留旧版本。
-4. **问答**：LangGraph调度模型及工具，检索相关资料；完整列举类问题可补读有界短文或连续列表，再生成答案。
-5. **依据校验**：引用核对正文指纹、启用状态和来源版本；历史依据变化时拒绝重放旧答案。
-
-## 目录
-
-|目录|内容|
-|---|---|
-|`backend/`|FastAPI、解析、检索、模型适配、LangGraph、来源与数据域校验|
-|`backend/migrations/`|Alembic版本化迁移|
-|`frontend/`|公网版Vue前端，保留用户基线|
-|`tools/`|原有数据库、模型、备份恢复和应用生命周期工具|
-|`work/P3_Intranet/Personal/app/`|P3.3服务、门户接口、持久任务、来源与进程管理|
-|`work/P3_Intranet/Personal/portal/`|Node/Playwright采集器及合成策略回归源码|
-|`work/P3_Intranet/Personal/frontend/`|P3.3 Vue源码及依赖锁文件|
-|`work/P3_Intranet/Personal/tests/`|P3.3现有Python测试源码|
-|`work/P3_Intranet/Personal/tools/P33.ps1`|P3.3自有启动/状态/停止入口|
-|`work/P3_Intranet/Ollama/wsl_egress_probe.py`|原WSL模型服务启动所需出口探针|
-|`docs/maintenance/`|源码归档工具，不属于应用启动路径|
-
-`work/`暂时保留部分生产源码，是历史开发形成的布局。本次用白名单纳入版本管理，没有迁移目录或改写路径。除明确源码外，其余历史验证、运行材料默认忽略。
-
-## 生命周期与安全边界
-
-- 共享原生Windows PostgreSQL集群在55432，P33启动器不负责自动恢复它；不能替换成系统5432或Docker实例。
-- 本机模型端点为11435，WSL服务限制回环访问、关闭云端；当前原生工具模型为`qwen3:4b-instruct-2507-q4_K_M`。
-- 门户登录由用户在独立持久Edge配置中完成。Cookie、凭据、精确目的地许可和正文均不进入源码仓库。
-- 完成一轮正常更新与“全部正文/附件覆盖完整”是不同状态；失败和来源待办必须保留。
-- 数据库恢复、模型服务与应用停止分别管理；应用停止不能随意停止共享数据库或其他应用。
+根VERSION发布目标、pyproject固定版本和运行包/前端版本分层校验，未来升版需人工同批更新，不声称自动同步。旧work中PG/模型/Office/原件/登录态为显式外部运行依赖；兼容控制代理待维护窗口退出，不声称零work依赖或已生产切换。范围、自检、缺口和原件见maintenance/功能裁剪与阶段收口交付.md。
