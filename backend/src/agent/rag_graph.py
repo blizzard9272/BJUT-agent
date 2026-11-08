@@ -40,7 +40,7 @@ def validate_sources(sources,target,*,external_fresh=False):
 def current_sources(state):
     return [dict(hit,origin='local') for _,hit in state['local'].values()]
 
-def new_state(query,history,request_id,thread_id,deadline):
+def new_state(query,history,request_id,thread_id,deadline,web=False):
     provided={m.rstrip('.,;，。；:!?！？)]}】》') for m in re.findall(r'https?://[^\s<>"\']+',query)}
     urls=sorted(u for u in provided if a._official_url(u))
     years={int(y) for y in re.findall(r'20\d{2}',query)}
@@ -51,7 +51,7 @@ def new_state(query,history,request_id,thread_id,deadline):
     messages.append({'role':'user','content':query})
     return dict(state_version=STATE_VERSION,query=query,request_id=request_id,thread_id=thread_id,deadline=deadline,
         messages=messages,provided_urls=sorted(provided),query_urls=urls,requested_year=next(iter(years)) if len(years)==1 else None,
-        explicit_web=a._explicit_web_request(query) or bool(provided),local={},external={},url_map={},read_cache={},searched_local_queries=[],
+        explicit_web=a._explicit_web_request(query) or bool(provided),web_enabled=bool(web),local={},external={},url_map={},read_cache={},searched_local_queries=[],
         latest_local_year=None,force_finalize=False,web_notice=None,searches=0,reads=0,rounds=0,plan_calls=0,format_calls=0,
         model_calls=0,usage_total={},tool_names=[],answer=None,fail=None,route='plan',trace=[])
 
@@ -136,7 +136,7 @@ class Workflow:
         if final:choice='none'
         elif s['plan_calls']==0:choice={'type':'function','function':{'name':'local_search'}}
         elif s['explicit_web'] and s['query_urls'] and s['reads']==0:choice={'type':'function','function':{'name':'read_url'}}
-        elif s['explicit_web'] and not s['query_urls'] and s['searches']==0:choice={'type':'function','function':{'name':'firecrawl_search'}}
+        elif s['explicit_web'] and not s['query_urls'] and s['searches']==0:choice={'type':'function','function':{'name':'web_search'}}
         elif s['searches']>0 and s['reads']==0 and s['url_map']:choice={'type':'function','function':{'name':'read_url'}}
         else:choice='auto'
         response=self.model(s,'plan:'+str(s['plan_calls']),s['messages'],choice,json_mode=final,tools_enabled=not final)
@@ -166,7 +166,7 @@ class Workflow:
                 # The old query/body protections remain inside these operations.
                 return a.execute_tool(s,self.target,self.budget,name,params)
             return self.step(s,'tool:'+str(s['rounds']),{'name':name,'args':params},run)
-        tools=tools_for(execute)
+        tools=tools_for(execute,s)
         if name not in tools: raise ModelError('rag_tool_arguments')
         # Successful cached tool state is revalidated immediately after restoration.
         update=tools[name].invoke(args,config={'callbacks':[]})
@@ -201,13 +201,13 @@ class Workflow:
 def error_result(query,code,model=None,budget=None):
     return a._result(query,'error',a._message(code),[],[],[],model,0,{},code,[],budget or {'status':'not_sent'})
 
-def ask(query,db_path,history=None,*,request_id=None,thread_id=None,explicit_retry=False):
+def ask(query,db_path,history=None,*,request_id=None,thread_id=None,explicit_retry=False,web=False):
     # Disable inherited LangSmith tracing too. No framework SDK remote client is constructed.
     from security.data_domains import space_context
     with space_context(db_path),tracing_context(enabled=False):
-        return _ask(query,db_path,history,request_id=request_id,thread_id=thread_id,explicit_retry=explicit_retry)
+        return _ask(query,db_path,history,request_id=request_id,thread_id=thread_id,explicit_retry=explicit_retry,web=web)
 
-def _ask(query,db_path,history,*,request_id,thread_id,explicit_retry):
+def _ask(query,db_path,history,*,request_id,thread_id,explicit_retry,web=False):
     try:
         from integrations.local_model import route, require_model, settings_for
         local=route(db_path)
@@ -243,12 +243,16 @@ def _ask(query,db_path,history,*,request_id,thread_id,explicit_retry):
             else:
                 request_id=request_id or __import__('uuid').uuid4().hex;thread_id=thread_id or request_id
                 deadline=time.time()+110;saver=InMemorySaver()
+            if web:
+                # The public-web batch is scoped to this turn only; it never widens model egress.
+                from security import web_scope
+                stack.enter_context(web_scope.session(db_path))
             flow=Workflow(db_path,budget,settings,store,request_id);graph=flow.build(saver)
             config={'configurable':{'thread_id':request_id},'recursion_limit':40,'callbacks':[]}
             saved=graph.get_state(config)
             from security.data_domains import stamp, check_stamp
             if saved.values:check_stamp(db_path,saved.values['data'])
-            inputs=None if saved.values else {'data':dict(new_state(query,history,request_id,thread_id,deadline),**stamp(db_path))}
+            inputs=None if saved.values else {'data':dict(new_state(query,history,request_id,thread_id,deadline,web=web),**stamp(db_path))}
             data=graph.invoke(inputs,config,durability='sync')['data']
             result=data.get('result') or error_result(query,data.get('fail') or 'invalid_citations',settings.model,budget.snapshot())
             if result['status']=='ok':validate_sources(result['sources'],db_path,external_fresh=True)
@@ -260,7 +264,10 @@ def _ask(query,db_path,history,*,request_id,thread_id,explicit_retry):
             result['agent'].update(orchestrator='langgraph-stategraph',state_version=STATE_VERSION,thread_id=thread_id,request_id=request_id,
                 persistence='postgresql' if store else 'ephemeral-test',nodes=data['trace'],tool_rounds=data['rounds'],planning_calls=data['plan_calls'],formatting_calls=data['format_calls'])
             if local:
-                result['agent'].update(model_location='local',local_model_requests=result['agent']['model_requests'],cloud_model_requests=0)
+                cloud = local.get('generation_mode') == 'cloud'
+                result['agent'].update(model_location='cloud' if cloud else 'local',
+                    local_model_requests=0 if cloud else result['agent']['model_requests'],
+                    cloud_model_requests=result['agent']['model_requests'] if cloud else 0)
                 if result['retrieval'].get('retrieval_mode') not in {'hybrid', 'conversation_focus'}:
                     result['retrieval'].update(retrieval_mode='bm25',embedding_status='embedding_disabled',embedding_usage={})
             if store:store.completed(request_id,result)
@@ -274,4 +281,9 @@ def _ask(query,db_path,history,*,request_id,thread_id,explicit_retry):
     except (ModelError,BudgetError) as error:
         result=error_result(query,error.code)
         result['agent'].update(orchestrator='langgraph-stategraph',request_id=request_id,thread_id=thread_id)
+        # A pre-send refusal still has to become a stored failure, otherwise the
+        # turn stays "running" forever and the UI can only show "paused".
+        if store:
+            try:store.completed(request_id,result)
+            except ModelError:pass
         return result

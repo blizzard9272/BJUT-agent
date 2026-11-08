@@ -29,11 +29,10 @@ DOC显式配置 `BJUT_DOC_WSL_DISTRIBUTION=BJUT-DOC-Stage1-20261104`，仅该独
 ./scripts/project.ps1 -Action stop -Config ./configs/isolated.local.json
 ./scripts/project.ps1 -Action setup -CheckOnly -Config ./configs/isolated.local.json
 ./scripts/project.ps1 -Action parser-check -Config ./configs/isolated.local.json
-./scripts/project.ps1 -Action test -Arguments @('-q','--tb=short','-rs')
 ./scripts/project.ps1 -Action audit
 ```
 
-Vite开发代理必须显式BJUT_DEV_API_URL，限定回环HTTP；正式静态构建由API同源提供。采集器安装/策略测试用 `npm --prefix services/portal-collector ci --ignore-scripts` 和同前缀 `test`，现有锁不升级。
+Vite开发代理必须显式BJUT_DEV_API_URL，限定回环HTTP；正式静态构建由API同源提供。采集器安装使用 `npm --prefix services/portal-collector ci --ignore-scripts`，现有锁不升级。测试/验收程序及独立测试环境只保留本机，不随第三阶段源码检查点发布。
 
 ## 新环境与打包
 
@@ -43,10 +42,10 @@ Vite开发代理必须显式BJUT_DEV_API_URL，限定回环HTTP；正式静态�
 
 解析主实现位于services/document-parser/src/worker.py，BJUT_PARSER_SOURCE_ROOT是源码根；当前BJUT_PARSER_ROOT绑定var/tools/document-parser中新建的解释器和Office。旧AssetRuntime安装原地保留，未作为当前运行依赖；实际DOC补验范围和限制见正式迁移交付。
 
-## 运维与隔离验收
+## 运维与发布边界
 
 backup/restore必须明确BJUT_INFRA_ROOT/BJUT_PG_BIN/BJUT_PG_PORT和运行目标；只恢复到全新未占用目标，失败现场保留。通过统一入口的Arguments传入显式--target/--out或--bundle/--name/--home；不得借兼容默认值操作共享集群。
 
-`./scripts/project.ps1 -Action acceptance -Arguments @('--output','D:/SoftwareProjects/BJUT-agent/backend/tests/_output/stage3-closeout-20261103/<全新目录>')` 调用当前stage3_acceptance，安装清洁快照wheel并创建合成PG/API/浏览器/恢复目标。端口55573/55574/55563/55564占用时拒绝，不停止未知进程。模型/向量/预检为测试替身，真实数据库/文件/来源/生命周期另列。不得把此命令用于生产目录或将Mock当真实模型验收。
+第三阶段检查点不发布隔离验收启动器。已有测试环境和证据保留本机；正式安装、运行与备份入口不依赖它们。
 
 旧Personal的P33.ps1、app/launcher.py与app/server.py日常代理已改为明确拒绝，原件留存；56份历史脚本未修改／运行。其他P/M历史工具和默认值不属于当前日常链，不用于本机维护。11-03“私有状态不迁／不操作生产”属于已替代的源码阶段边界；11-04按用户明确授权执行了本机维护迁移，完整限制和实际证据以正式迁移交付为准。

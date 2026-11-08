@@ -7,7 +7,7 @@ from p1_database import migrate_schema,runtime_database,write_json,assert_target
 from agent.rag_state import setup
 
 def upgrade(target):
-    from demo import exclusive
+    from operation_lock import exclusive
     assert_target_ready(target)
     with exclusive(target.parent/'.in-use.lock'):
         migrate_schema(target)

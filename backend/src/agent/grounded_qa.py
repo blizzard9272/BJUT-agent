@@ -215,7 +215,24 @@ def select_sections(body, query):
     return [(text, 'complete_related_sections', False) for _,text in sorted(chosen)]
 
 
+def explicit_document_ids(query, documents, planned_title=''):
+    """Bind a named source before semantic expansion; planner titles need user support."""
+    def normalized(value):
+        return ''.join(c.lower() for c in value if c.isalnum())
+    original=normalized(query)
+    matches=[(ident,normalized(doc['title'])) for ident,doc in documents.items()
+             if len(normalized(doc['title']))>=8 and normalized(doc['title']) in original]
+    # A shorter title contained in a named full title is not another requested source.
+    matches=[(i,t) for i,t in matches if not any(t!=other and t in other for _,other in matches)]
+    if matches:return [i for i,_ in matches]
+    title=normalized(planned_title)
+    if len(title)>=8 and title in original:
+        return [i for i,d in documents.items() if normalized(d['title'])==title]
+    return []
+
+
 def search_and_read(query, target, rewritten_query=None, *, use_vectors=False, document_ids=None,
+                    target_title='',
                     exclude_items=None, search_topic=''):
     from retrieval.search import load_snapshot, make_hit
     from integrations.local_model import evidence_allowed
@@ -225,6 +242,9 @@ def search_and_read(query, target, rewritten_query=None, *, use_vectors=False, d
     from persistence.asset_store import filter_documents, related_ids, requested_ids
     allowed = filter_documents(target, allowed)
     rows = [row for row in rows if row['document_id'] in allowed]
+    named_ids=explicit_document_ids(query,allowed,target_title)
+    if named_ids:
+        document_ids=named_ids
     if not document_ids:
         requested=requested_ids(target,query)
         if requested and len(requested)<=MAX_DOCUMENTS:
@@ -275,9 +295,17 @@ def search_and_read(query, target, rewritten_query=None, *, use_vectors=False, d
                     'collection_complete':False}
     elif use_vectors:
         from retrieval.hybrid_search import dense_candidates
+        from security.cloud_embedding import configuration as cloud_embedding
+        cloud_vectors=bool(cloud_embedding(target))
+        if cloud_vectors:
+            from retrieval.cloud_retrieval import dense_candidates
         from integrations.llm_client import ModelError
+        from integrations.embedding_client import EmbeddingError
         try:
             dense,vector_meta=dense_candidates(query,target,allowed,[r for r in rows if r['document_id'] in allowed])
+        except EmbeddingError as error:
+            if not cloud_vectors:raise
+            vector_meta={'embedding_status':'degraded','embedding_error':error.code,'provider':'bailian'}
         except ModelError as error:
             if error.code not in {'local_retrieval_uncertain','local_retrieval_unavailable','local_model_busy','local_retrieval_index_invalid'}:raise
             vector_meta={'embedding_status':'degraded','embedding_error':error.code}

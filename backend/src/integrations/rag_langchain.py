@@ -75,7 +75,7 @@ class ReadArguments(BaseModel):
     model_config=ConfigDict(extra='forbid',strict=True)
     url: str=Field(min_length=1,max_length=2048)
 
-def tools_for(executor):
+def tools_for(executor, state=None):
     from agent import rag_agent as a
     schemas=[SearchArguments,WebSearchArguments,ReadArguments]
     result={}

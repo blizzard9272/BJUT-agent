@@ -13,7 +13,16 @@ from integrations.llm_client import ModelError
 _installed = False
 
 
-def install(log_path: Path, *, database_port: int = 55432, collector_port: int = 18106):
+def web_request_allowed(url, method):
+    """Exact Firecrawl v2 endpoints, only inside an approved web batch session."""
+    from security import web_scope
+    try:
+        return web_scope.endpoint_allowed(url, method)
+    except ModelError:
+        return False
+
+
+def install(log_path: Path, *, database_port: int = 55432, collector_port: int = 18106, cloud_endpoint=None, embedding_endpoint=None, portal_enabled=None):
     global _installed
     if _installed:
         return
@@ -31,6 +40,26 @@ def install(log_path: Path, *, database_port: int = 55432, collector_port: int =
     if not isinstance(collector_port,int) or not 1024<=collector_port<=65535:
         raise ValueError('invalid_collector_port')
     allowed_ports = {database_port, 11435, collector_port, 18107}
+    if portal_enabled is None:portal_enabled=not bool(cloud_endpoint)
+    if not portal_enabled:allowed_ports.discard(collector_port)
+    from urllib.parse import urlsplit
+    from security.cloud_scope import capability
+    from security.cloud_embedding import capability as embedding_capability
+    from security.portal_runtime import bridge_request
+    from security import web_scope
+    import ipaddress
+    cloud_host = urlsplit(cloud_endpoint).hostname if cloud_endpoint else None
+    embedding_host = urlsplit(embedding_endpoint).hostname if embedding_endpoint else None
+    addresses_by_host = {}
+    def active_hosts():
+        hosts=set()
+        if capability.get() and cloud_host:hosts.add(cloud_host)
+        grant=embedding_capability.get()
+        if grant and grant['endpoint']==embedding_endpoint and embedding_host:hosts.add(embedding_host)
+        if web_scope.host_open():hosts.add(web_scope.HOST)
+        return hosts
+    if cloud_host:
+        allowed_ports = {database_port}
 
     def record(kind, address, allowed):
         with lock:
@@ -41,6 +70,10 @@ def install(log_path: Path, *, database_port: int = 55432, collector_port: int =
     def is_allowed(address):
         try:
             host, port = address[0], int(address[1])
+            if cloud_host and portal_enabled and bridge_request.get() and host in {'127.0.0.1','::1'} and port==collector_port:
+                return True
+            if port == 443 and any(host in addresses_by_host.get(h,set()) for h in active_hosts()):
+                return True
             return host in {'127.0.0.1', '::1'} and (port in allowed_ports or making_pair.get())
         except (IndexError, TypeError, ValueError):
             return False
@@ -60,6 +93,14 @@ def install(log_path: Path, *, database_port: int = 55432, collector_port: int =
         return original_connect_ex(sock, address)
 
     def getaddrinfo(host, *args, **kwargs):
+        name=host.decode() if isinstance(host,bytes) else host
+        if name in active_hosts():
+            result = original_getaddrinfo(host, *args, **kwargs)
+            addresses = {row[4][0] for row in result}
+            if not addresses or any(not ipaddress.ip_address(a).is_global for a in addresses):
+                raise ModelError('space_egress_denied')
+            addresses_by_host.setdefault(name,set()).update(addresses)
+            return result
         if host not in {'127.0.0.1', '::1', b'127.0.0.1', b'::1'}:
             record('dns', host, False)
             raise ModelError('space_egress_denied')
@@ -89,7 +130,14 @@ def install(log_path: Path, *, database_port: int = 55432, collector_port: int =
         reranker = (url == 'http://127.0.0.1:18107/reranking' and request.method == 'POST'
                     or url == 'http://127.0.0.1:18107/props' and request.method == 'GET'
                     or url == 'http://127.0.0.1:18107/tokenize' and request.method == 'POST')
-        ok = api or ollama or reranker
+        cloud = bool(cloud_endpoint and capability.get() and request.method == 'POST'
+                     and url == cloud_endpoint + '/chat/completions')
+        grant=embedding_capability.get()
+        embedding=bool(embedding_endpoint and grant and grant['endpoint']==embedding_endpoint
+                       and request.method=='POST' and url==embedding_endpoint)
+        portal=bool(portal_enabled and api and bridge_request.get()==url)
+        web = web_request_allowed(url, request.method)
+        ok = cloud or embedding or portal or web or (not cloud_endpoint and ((api and portal_enabled) or ollama or reranker))
         record('http:' + request.method, url, ok)
         if not ok:
             raise ModelError('space_egress_denied')

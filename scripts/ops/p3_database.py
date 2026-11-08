@@ -9,7 +9,7 @@ sys.path[:0]=[str(ROOT/'scripts/ops')]
 
 
 def upgrade(target,domain):
-    from demo import exclusive
+    from operation_lock import exclusive
     from p1_database import assert_target_ready,configuration,write_json
     from alembic.config import Config
     from alembic import command

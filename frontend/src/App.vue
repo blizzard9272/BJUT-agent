@@ -45,7 +45,7 @@ async function loadRuntime(){
   runtimeError.value=''
   try{const response=await fetch('/api/runtime',{cache:'no-store'});if(!response.ok)throw Error();const info=await response.json();
     if(info.data_space?.data_domain!=='internal_personal'||!info.data_space.space_id)throw Error()
-    personalSpaceId.value=info.data_space.space_id;runtimeIdentity.value=info.instance_id||'';runtimeNotice.value='个人资料域 · 本机 Ollama · 门户独立窗口'
+    personalSpaceId.value=info.data_space.space_id;runtimeIdentity.value=info.instance_id||'';runtimeNotice.value=info.generation_mode==='cloud'?'公开／合成资料隔离试用 · 云端 '+info.model:'个人资料域 · 本机 Ollama · 门户独立窗口'
   }catch{runtimeError.value='无法读取当前个人资料域，请核对服务后重试。'}
 }
 watch(menuOpen,value=>document.body.classList.toggle('mobile-menu-open',value))

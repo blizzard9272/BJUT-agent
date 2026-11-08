@@ -133,18 +133,22 @@ class Conversations:
         return {'items': rows[:limit], 'next_cursor': rows[limit-1]['thread_id'] if len(rows)>limit else None,
                 'space_id': scope['space_id']}
 
-    def prepare(self, query, thread_id=None, client_token=None):
+    def prepare(self, query, thread_id=None, client_token=None, web=False):
         scope = self.ready()
         tid = thread_id or uuid4().hex
         with self.lease(tid), connect(self.target) as c, c.transaction():
             c.execute('SELECT pg_advisory_xact_lock(6806192027)')
             if client_token:
-                previous = c.execute('''SELECT r.request_id,r.thread_id,r.query FROM p33_conversation_turns t
+                previous = c.execute('''SELECT r.request_id,r.thread_id,r.query,r.input_json FROM p33_conversation_turns t
                     JOIN p2_requests r USING(request_id) WHERE t.client_token=%s''', (client_token,)).fetchone()
                 if previous:
                     self._thread(c, previous['thread_id'], scope)
                     check_request(self.target, previous['request_id'])
-                    if previous['query'] != query or (thread_id and previous['thread_id'] != thread_id):
+                    try:
+                        stored_web = json.loads(previous['input_json'] or '{}').get('web') is True
+                    except ValueError:
+                        stored_web = False
+                    if previous['query'] != query or stored_web != bool(web) or (thread_id and previous['thread_id'] != thread_id):
                         raise ModelError('rag_step_conflict')
                     return {'request_id': previous['request_id'], 'thread_id': previous['thread_id'], 'reused': True}
             if thread_id:
@@ -155,7 +159,10 @@ class Conversations:
                 if blocked:
                     raise ModelError('conversation_previous_pending')
             else:
-                if c.execute('SELECT count(*) AS n FROM p2_threads').fetchone()['n'] >= MAX_THREADS:
+                live = '''SELECT count(*) AS n FROM p2_threads t
+                    JOIN p33_conversations c ON c.thread_id=t.thread_id
+                    WHERE c.deleted_at IS NULL'''
+                if c.execute(live).fetchone()['n'] >= MAX_THREADS:
                     raise ModelError('rag_state_limit')
                 now = time.time()
                 c.execute('INSERT INTO p2_threads(thread_id,created_at) VALUES(%s,%s)', (tid, now))
@@ -166,7 +173,7 @@ class Conversations:
                 raise ModelError('conversation_turn_limit')
             rid = uuid4().hex
             c.execute('INSERT INTO p2_requests(request_id,thread_id,query,input_json,created_at) VALUES(%s,%s,%s,%s,%s)',
-                      (rid, tid, query, json.dumps({'query': query}, ensure_ascii=False), time.time()))
+                      (rid, tid, query, json.dumps({'query': query, 'web': bool(web)}, ensure_ascii=False), time.time()))
             bind_request(c, rid, stamp(self.target))
             seq = c.execute('SELECT COALESCE(max(turn_no),0)+1 AS n FROM p33_conversation_turns WHERE thread_id=%s', (tid,)).fetchone()['n']
             c.execute('INSERT INTO p33_conversation_turns(request_id,thread_id,turn_no,client_token) VALUES(%s,%s,%s,%s)',
@@ -186,27 +193,46 @@ class Conversations:
                 WHERE thread_id=%s''', (title if title is not None else row['title'], time.time() if delete else None, tid))
         return {'updated': True}
 
-    def run(self, query, thread_id, request_id, explicit_retry=False):
+    def run(self, query, thread_id, request_id, explicit_retry=False, web=None):
         scope = self.ready()
         if not thread_id or not request_id:
             raise ModelError('rag_request_unknown')
         with self.lease(thread_id):
             with connect(self.target) as c:
                 self._thread(c, thread_id, scope)
-                row = c.execute('SELECT request_id FROM p33_conversation_turns WHERE request_id=%s AND thread_id=%s',
-                                (request_id, thread_id)).fetchone()
+                row = c.execute('SELECT request_id,input_json FROM p33_conversation_turns t JOIN p2_requests r USING(request_id) '
+                                'WHERE t.request_id=%s AND t.thread_id=%s', (request_id, thread_id)).fetchone()
                 if not row:
                     raise ModelError('rag_request_unknown')
-            Store(self.target).get(request_id, thread_id)
+                if web is None:
+                    try:
+                        web = json.loads(row['input_json'] or '{}').get('web') is True
+                    except ValueError:
+                        web = False
             from agent.rag_agent import ask
+            from agent.rag_graph import error_result
+            from persistence.rag_budget import BudgetError
             from conversations.conversation_memory import current_turn, load, finish
-            token = current_turn.set(load(self.target, request_id, thread_id))
+            token = None
             try:
-                result = ask(query, self.target, thread_id=thread_id, request_id=request_id, explicit_retry=explicit_retry)
+                Store(self.target).get(request_id, thread_id)
+                token = current_turn.set(load(self.target, request_id, thread_id))
+                try:
+                    result = ask(query, self.target, thread_id=thread_id, request_id=request_id,
+                                 explicit_retry=explicit_retry, web=bool(web))
+                except (ModelError, BudgetError) as error:
+                    # Pre-send refusals (web disabled, quota, missing configuration)
+                    # become a stored failure instead of a request stuck in running.
+                    result = error_result(query, getattr(error, 'code', 'rag_unavailable'))
+                    try:
+                        Store(self.target).completed(request_id, result)
+                    except ModelError:
+                        pass
                 finish(self.target, request_id, thread_id, result)
                 return result
             finally:
-                current_turn.reset(token)
+                if token is not None:
+                    current_turn.reset(token)
 
     def project(self, row, running):
         check_request(self.target, row['request_id'])
@@ -228,9 +254,19 @@ class Conversations:
             if result is not None:
                 from agent.personal_graph import present_sources
                 present_sources(result, self.target)
-                result = {key: result[key] for key in ('kind','query','status','message','paragraphs','sources','unknowns','retrieval','error_code') if key in result}
+                agent = result.get('agent') or {}
+                kept = {key: result[key] for key in ('kind','query','status','message','paragraphs','sources','unknowns','retrieval','error_code') if key in result}
+                public = {key: agent[key] for key in ('web','web_notice','model_location') if key in agent}
+                if public:
+                    kept['agent'] = public
+                result = kept
+        try:
+            stored = json.loads(row['input_json'] or '{}')
+        except (KeyError, ValueError):
+            stored = {}
+        web = isinstance(stored, dict) and stored.get('web') is True
         return {'request_id': row['request_id'], 'thread_id': row['thread_id'], 'turn_no': row['turn_no'],
-                'query': row['query'], 'created_at': row['created_at'], 'status': status,
+                'query': row['query'], 'created_at': row['created_at'], 'status': status, 'web': web,
                 'can_retry': not running and not expired and row['status'] != 'done',
                 'explicit_retry': row['status'] in {'uncertain','running'}, 'sources_valid': sources_valid, 'result': result}
 

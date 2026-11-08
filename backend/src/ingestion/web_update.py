@@ -214,7 +214,8 @@ class UpdateService:
 
                 # Invalidate before any rebuild/network wait. A crash cannot expose old evidence.
                 tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                if 'embedding_cache' in tables:
+                from retrieval.vector_cache import retain_version_vectors
+                if 'embedding_cache' in tables and not retain_version_vectors(self.db_path):
                     keys = [chunk_key(dict(r)) for r in c.execute('SELECT * FROM chunks WHERE document_id=?',(did,))]
                     c.executemany("DELETE FROM embedding_cache WHERE kind='document' AND cache_key=?",[(k,) for k in keys])
                 if 'embedding_index_state' in tables:

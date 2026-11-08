@@ -10,11 +10,21 @@ import httpx
 from persistence.m62_budget import M62BudgetError, mark_uncertain, reserve_answer, settle_request
 
 MODEL = 'qwen-flash-2025-07-28'
-SUPPORTED_MODELS = frozenset({MODEL, 'qwen3.7-flash-2026-07-15'})
+SUPPORTED_MODELS = frozenset({MODEL, 'qwen3.7-flash-2026-07-15', 'deepseek-v4-pro-0813'})
 BASE_URL = 'https://dashscope.aliyuncs.com/compatible-mode/v1'
 ENV_FILE = Path(os.environ['BJUT_ENV_FILE']) if os.environ.get('BJUT_ENV_FILE') else None
 
 MESSAGES = {
+    'cloud_batch_authorization_required':'本批次云检索及模型调用尚未获得独立授权，请先确认本机授权清单。',
+    'cloud_batch_budget_exhausted':'本批次云检索累计硬上限已达到，没有继续发送请求。',
+    'model_auth_failed':'云模型鉴权失败，请在本机检查密钥与权限；没有切换模型或自动重试。',
+    'model_access_denied':'云供应商拒绝访问，请检查账号／业务空间的模型权限、地域和服务开通状态；没有自动重试或切换模型。',
+    'model_free_tier_exhausted':'该模型免费额度已耗尽，且供应商启用了免费额度用完即停。若同意按量付费，请在百炼控制台关闭对应开关；更换Key不会解除此限制。',
+    'model_rate_limited':'云模型限流，请稍后显式重试；没有切换模型或自动重试。',
+    'cloud_scope_denied':'云端隔离目标或资料策略不匹配，请核对本机配置。',
+    'cloud_material_denied':'当前内容未经本批次外发授权，请求已在发送前拒绝。',
+    'cloud_history_denied':'该会话含非本批次云通道记录，已在发送前拒绝。',
+    'cloud_config_mismatch':'云端端点或明确型号与隔离目标配置不一致。',
     'model_calls_disabled':'演示副本尚未启用真实模型调用。本次仅提供检索依据；真实回答效果待另行授权验证。',
     'model_not_configured':'模型尚未配置，请在后端本地配置北京地域百炼密钥后重试。',
     'model_config_invalid':'模型配置不匹配，请核对北京地域、受支持的端点和已支持的模型ID。',

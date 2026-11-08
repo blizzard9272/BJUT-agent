@@ -26,6 +26,9 @@ def init_schema(db_path):
    updated_at TEXT NOT NULL)''')
 
 def document_allowed(db_path, document):
+ from security.cloud_scope import configuration, document_allowed as cloud_allowed
+ cloud=configuration(db_path)
+ if cloud and cloud.get('embedding'):return cloud_allowed(db_path,document)
  from security.data_domains import policy
  value=policy(db_path)
  if value and (value['data_domain']=='internal_simulated' or not value['external_allowed']): return False

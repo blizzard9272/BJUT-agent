@@ -50,7 +50,10 @@ def bind_reservation(connection, path, ledger_id):
     provider=row['provider']
     existing=connection.execute('''SELECT COUNT(*) FROM p2_attempts a JOIN rag_requests r
         ON r.request_id=a.ledger_id WHERE a.request_id=? AND r.provider=?''',(step['request_id'],provider)).fetchone()[0]
-    limit={'firecrawl_search':1,'firecrawl_read':3,'model':7}.get(provider)
+    from security import web_scope
+    request=web_scope.request_limits()
+    limit={'firecrawl_search':request['searches_per_request'],
+           'firecrawl_read':request['reads_per_request'],'model':7}.get(provider)
     if limit is not None and existing>=limit: raise ModelError('rag_turn_limit')
     if provider=='model':
         stage='plan:%' if step['key'].startswith('plan:') else 'format'

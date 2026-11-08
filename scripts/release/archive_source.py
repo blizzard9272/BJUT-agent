@@ -12,8 +12,15 @@ from uuid import uuid4
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
-RELEASES = ROOT / 'backend/tests/_output/source-audit'
+RELEASES = ROOT / 'var/releases/source-audit'
 REQUIRED = {
+    'backend/migrations/cloud_versions/cloud_0001.py', 'scripts/ops/cloud_admin.py',
+    'scripts/ops/verify_backup_restore.py', 'backend/tests/cloud_managed_mock.py',
+    'backend/tests/cloud_managed_check.py', 'backend/tests/test_cloud_managed_admin.py',
+    'services/portal-collector/src/runtime-budget.mjs', 'services/portal-collector/tests/runtime-budget.test.mjs',
+    'scripts/ops/read_only_inventory.py', 'scripts/setup/install_backend.py',
+    'backend/tests/deployment_rehearsal.py', 'backend/tests/deployment_mock_server.py',
+    'backend/tests/test_deployment_slots.py',
     '.gitignore', 'README.md', 'VERSION', 'CHANGELOG.md', 'backend/.env.example',
     'backend/src/main.py', 'backend/src/integrations/local_model.py', 'backend/src/agent/rag_graph.py',
     'backend/src/integrations/rag_langchain.py', 'backend/pyproject.toml', 'backend/requirements.txt', 'backend/requirements.lock.txt',
@@ -113,6 +120,18 @@ REQUIRED |= {
     'backend/src/security/rag_consent.py',
 }
 REQUIRED |= {'scripts/project.ps1','scripts/setup/project.ps1','scripts/ops/asset_backup.py','services/document-parser/src/worker.py','services/portal-collector/package.json','configs/deployment.example.json'}
+REQUIRED |= {'backend/src/security/cloud_embedding.py','backend/src/retrieval/cloud_retrieval.py',
+             'backend/tests/test_cloud_embedding.py','backend/tests/cloud_retrieval_check.py',
+             'backend/tests/fixtures/cloud_retrieval.json'}
+REQUIRED |= {'scripts/ops/cloud_daily_consent_schema.py','backend/tests/synthetic_cloud_provider.py',
+             'backend/tests/cloud_closure_server.py','backend/tests/cloud_closure_check.py',
+             'backend/tests/cloud_closure_audit.py','backend/tests/cloud_closure_db_restart.py',
+             'backend/tests/test_cloud_index_batches.py'}
+REQUIRED |= {'backend/src/security/portal_runtime.py','backend/src/security/credential_payload.py',
+             'backend/tests/test_portal_cloud_separation.py','backend/tests/portal_cloud_check.py',
+             'backend/tests/portal_cloud_server.py','backend/tests/portal_simulated_bridge.py',
+             'backend/tests/portal_cloud_audit.py','backend/tests/portal_cloud_live_check.py',
+             'backend/tests/portal_cloud_restart.py'}
 REQUIRED |= {'services/document-parser/src/worker.py', 'services/portal-collector/src/notice-list-shape.mjs', 'services/portal-collector/tests/gap-policy.test.mjs', 'services/portal-collector/src/coverage_policy.mjs', 'scripts/ops/demo_data.py', 'scripts/ops/demo.py', 'scripts/ops/rag_serve.py', 'services/portal-collector/tests/proxy-protocol.test.mjs', 'scripts/ops/p1_serve.py', 'scripts/ops/upgrade_assets.py', 'services/portal-collector/tests/host-resolver-policy.test.mjs', 'services/portal-collector/tests/recovery-locator.test.mjs', 'scripts/ops/p2_database.py', 'services/portal-collector/tests/date-policy.test.mjs', 'services/portal-collector/src/destination-policy.mjs', 'services/portal-collector/src/collector.mjs', 'services/portal-collector/package-lock.json', 'services/portal-collector/src/portal-categories.mjs', 'services/portal-collector/src/notice-batch.mjs', 'services/portal-collector/package.json', 'services/portal-collector/tests/coverage-policy.test.mjs', 'services/document-parser/requirements.lock.txt', 'services/portal-collector/src/page-binding.mjs', 'scripts/ops/upgrade_conversations.py', 'scripts/ops/p1_demo.py', 'services/document-parser/office-runtime.example.json', 'services/portal-collector/src/category-adapter.mjs', 'services/portal-collector/src/date-policy.mjs', 'services/portal-collector/tests/demonstrated-entry-flow.test.mjs', 'scripts/ops/serve_demo.py', 'services/portal-collector/src/host-resolver-policy.mjs', 'services/portal-collector/tests/notice-batch.test.mjs', 'services/portal-collector/src/script-notice-entry.mjs', 'services/portal-collector/tests/script-notice-entry.test.mjs', 'services/portal-collector/src/recovery-locator.mjs', 'scripts/ops/p3_database.py', 'scripts/ops/p33_setup_retrieval_models.py', 'scripts/release/archive_source.py', 'services/portal-collector/src/gap-policy.mjs', 'scripts/ops/p1_database.py', 'services/portal-collector/tests/demonstrated-entry.test.mjs', 'services/portal-collector/src/element-pagination.mjs', 'services/portal-collector/tests/destination-policy.test.mjs', 'services/portal-collector/tests/category-source.test.mjs', 'services/portal-collector/tests/failure-policy.test.mjs', 'services/portal-collector/tests/notice-list-shape.test.mjs', 'scripts/ops/p3_demo.py', 'scripts/ops/rag_demo.py', 'services/portal-collector/tests/page-binding.test.mjs', 'scripts/ops/ollama_local.py', 'scripts/ops/p1_restore.py', 'scripts/ops/asset_backup.py', 'services/portal-collector/src/demonstrated-entry.mjs', 'services/portal-collector/src/category-source.mjs', 'services/portal-collector/src/proxy-protocol.mjs', 'services/portal-collector/src/content-assets.mjs', 'scripts/ops/p33_target_init.py', 'scripts/ops/upgrade_processing.py', 'services/portal-collector/tests/category-adapter.test.mjs', 'services/portal-collector/tests/content-assets.test.mjs', 'services/portal-collector/src/failure-policy.mjs', 'services/portal-collector/tests/element-pagination.test.mjs'}
 RETIRED_SOURCE_PATHS = {
     'work/P3_Intranet/Personal/frontend/public/assets/samples/公开资料示例.txt',
@@ -226,7 +245,49 @@ RETIRED_SOURCE_PATHS |= {'backend/tests/test_faq_management.py', 'frontend/src/f
 REQUIRED |= {'scripts/release/package_backend.py','backend/tests/stage3_acceptance.py','backend/tests/stage3_checks.py','backend/tests/test_feature_retirement.py'}
 
 REQUIRED.discard('backend/seed/official_faqs.json')
+REQUIRED |= {
+    'backend/src/security/cloud_scope.py',
+    'scripts/ops/cloud_trial.py',
+    'backend/tests/test_cloud_scope.py',
+    'backend/tests/test_cloud_archive.py',
+    'backend/tests/cloud_mock_check.py',
+    'backend/tests/cloud_trial_check.py',
+    'backend/tests/cloud_finish_check.py',
+}
 RETIRED_SOURCE_PATHS.add('backend/seed/official_faqs.json')
+# Explicit one-off guides retired by the user's 2026-11-05 document cleanup.
+# Required business sources and all other missing tracked paths still fail.
+RETIRED_SOURCE_PATHS.update({
+    'docs/maintenance/前端与独立服务归位执行说明.md',
+    'docs/maintenance/功能裁剪与阶段收口执行说明.md',
+    'docs/maintenance/部署切换与遗留门禁准备执行说明.md',
+})
+PRODUCTION_OPS = {
+    'README.md', 'asset_backup.py', 'close_interrupted.py', 'cloud_admin.py',
+    'cloud_daily_consent_schema.py', 'local_services.py', 'operation_lock.py',
+    'p1_database.py', 'p1_restore.py', 'p2_database.py', 'p3_database.py',
+    'p33_setup_retrieval_models.py', 'p33_target_init.py', 'upgrade_assets.py',
+    'upgrade_conversations.py', 'upgrade_processing.py', 'web_migrate.py', 'web_service.py',
+}
+
+
+def release_excluded(relative):
+    parts = PurePosixPath(relative).parts
+    return ('tests' in parts or 'fixtures' in parts or parts[0] in {'work', 'tools'}
+            or (parts[0] == 'docs' and relative.endswith('.py'))
+            or (len(parts) > 2 and parts[:2] == ('scripts', 'ops')
+                and parts[2] not in PRODUCTION_OPS))
+
+
+REQUIRED = {path for path in REQUIRED if not release_excluded(path)}
+REQUIRED |= {
+    'backend/src/agent/web_passage.py', 'backend/src/security/web_scope.py',
+    'backend/migrations/versions/p3_0005.py', 'backend/migrations/versions/p3_0006.py',
+    'scripts/ops/web_service.py', 'scripts/ops/web_migrate.py',
+    'scripts/ops/operation_lock.py', 'scripts/setup/install_backend.py',
+    'services/portal-collector/src/runtime-budget.mjs',
+}
+
 PRIVATE_PROBES = (
     'services/portal-collector/private/edge-profile/Default/Cookies',
     'services/portal-collector/node_modules/playwright/index.mjs',
@@ -282,6 +343,8 @@ def frontend_source(parts):
 
 
 def allowed_source(relative):
+    if release_excluded(relative):
+        return False
     parts = PurePosixPath(relative).parts
     name = parts[-1]
     if relative in {'.gitignore', 'README.md', 'AGENTS.md', 'CHANGELOG.md', 'VERSION'}:

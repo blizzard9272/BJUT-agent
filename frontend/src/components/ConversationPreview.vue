@@ -4,8 +4,15 @@ import MarkdownContent from './MarkdownContent.vue'
 import AnswerAssetImages from './AnswerAssetImages.vue'
 import UnreadAttachments from './UnreadAttachments.vue'
 import { buildAnswerPresentation } from '../answerPresentation'
-const props = defineProps({ question: String, answer: Object, retrieval: Object, generated: Object, mode: String, loading: Boolean, error: String, checking: Boolean, retryable: { type: Boolean, default: true } })
+const props = defineProps({ question: String, answer: Object, retrieval: Object, generated: Object, mode: String, loading: Boolean, web: Boolean, error: String, checking: Boolean, retryable: { type: Boolean, default: true } })
 const presentation = computed(() => buildAnswerPresentation(props.generated))
+const webTrace = computed(() => {
+  const trace = props.generated?.agent?.web?.trace
+  if (!trace) return null
+  const queries = Array.isArray(trace.queries) ? trace.queries.filter(item => item && item.query) : []
+  const pages = Array.isArray(trace.pages) ? trace.pages.filter(item => item && (item.url || item.title)) : []
+  return queries.length || pages.length ? { queries, pages } : null
+})
 defineEmits(['source', 'focus', 'copy', 'retry'])
 </script>
 
@@ -19,13 +26,33 @@ defineEmits(['source', 'focus', 'copy', 'retry'])
       <div class="assistant-message"><img class="assistant-avatar" src="/assets/svg/bjut-seal.svg" alt="北工大信息助手"><div class="answer-content">
         <template v-if="error"><p role="alert">{{ error }}</p><button v-if="retryable" type="button" class="btn" @click="$emit('retry')">{{ mode === 'qa' ? '重试回答' : '重试检索' }}</button></template>
         <div v-else-if="loading" class="answer-loading" role="status">
-          <span>{{ mode === 'qa' ? '正在整理相关资料' : '正在查找相关资料' }}</span>
+          <span>{{ web ? '正在联网检索并读取公开官网…' : mode === 'qa' ? '正在整理相关资料' : '正在查找相关资料' }}</span>
           <span class="loading-dots" aria-hidden="true"><i></i><i></i><i></i></span>
         </div>
         <template v-else>
         <template v-if="generated">
           <p v-if="generated.status !== 'ok' && generated.status !== 'no_results'" :role="generated.status === 'error' ? 'alert' : 'status'">{{ generated.message }}</p>
           <p v-if="generated.agent?.web_notice" class="source-meta agent-web-notice" role="status">{{ generated.agent.web_notice }}</p>
+          <p v-if="generated.agent?.web?.enabled && generated.agent.web.reads > 0" class="source-meta" role="status">已读取 {{ generated.agent.web.reads }} 个公开官网页面作为来源。</p>
+          <details v-if="webTrace" class="web-trace">
+            <summary>查看本轮检索过程（{{ webTrace.pages.length }} 页）</summary>
+            <ol class="web-trace-steps">
+              <li v-for="(step, index) in webTrace.queries" :key="'q' + index">
+                <span class="web-trace-label">官网站内搜索</span>
+                <span class="web-trace-query">{{ step.query }}</span>
+                <ul v-if="step.results?.length" class="web-trace-candidates">
+                  <li v-for="item in step.results.slice(0, 5)" :key="item.url">
+                    {{ item.title }}<template v-if="item.year">（{{ item.year }} 年）</template>
+                  </li>
+                </ul>
+              </li>
+              <li v-for="page in webTrace.pages" :key="'p' + page.url">
+                <span class="web-trace-label">读取正文</span>
+                <span class="web-trace-query">{{ page.title || page.url }}</span>
+                <span class="web-trace-meta">{{ page.characters }} 字 · {{ page.complete ? '整页' : '相关段落' }}</span>
+              </li>
+            </ol>
+          </details>
           <p v-if="generated.agent?.portal_sync" class="source-meta" role="status">
             门户同步：{{ generated.agent.portal_sync.complete ? '全栏目覆盖核验通过' : '覆盖未完整' }}；
             {{ generated.agent.portal_sync.date_from || '日期未知' }} 至 {{ generated.agent.portal_sync.date_to || '日期未知' }}；
@@ -51,7 +78,7 @@ defineEmits(['source', 'focus', 'copy', 'retry'])
             <p class="answer-unknowns-title">本轮资料范围与待确认事项：</p>
             <ul><li v-for="(unknown, index) in generated.unknowns" :key="index">{{ unknown }}</li></ul>
           </section>
-          <div class="answer-actions"><button v-if="generated.status === 'ok'" type="button" @click="$emit('copy')">复制答案</button><button v-if="retryable && generated.status === 'error' && !['internal_model_unconfigured', 'space_egress_denied', 'm62_authorization_required', 'm62_budget_exhausted'].includes(generated.error_code)" type="button" @click="$emit('retry')">重试回答</button></div>
+          <div class="answer-actions"><button v-if="generated.status === 'ok'" type="button" @click="$emit('copy')">复制答案</button><button v-if="retryable && generated.status === 'error' && !['internal_model_unconfigured', 'space_egress_denied', 'm62_authorization_required', 'm62_budget_exhausted', 'web_disabled', 'web_scope_denied', 'web_budget_exhausted', 'web_query_blocked'].includes(generated.error_code)" type="button" @click="$emit('retry')">重试回答</button></div>
         </template>
         <template v-else-if="retrieval">
           <h2>检索依据</h2><p class="retrieval-message" role="status">{{ retrieval.message }}</p>
@@ -74,4 +101,12 @@ defineEmits(['source', 'focus', 'copy', 'retry'])
 <style scoped>
 .subject-start { margin-top: 1.25rem; }
 .generated-subject-title { margin: 0 0 0.625rem; line-height: 1.7; }
+.web-trace { margin: 0.5rem 0 0.75rem; font-size: 0.8125rem; color: var(--muted, #5a6b72); }
+.web-trace summary { cursor: pointer; color: var(--ink, #16343c); }
+.web-trace-steps { margin: 0.5rem 0 0; padding-left: 1.1rem; display: grid; gap: 0.35rem; }
+.web-trace-label { display: inline-block; margin-right: 0.4rem; padding: 0 0.35rem; border-radius: 4px; background: rgba(11, 125, 143, 0.1); color: #0b7d8f; font-size: 0.75rem; }
+.web-trace-query { color: var(--ink, #16343c); }
+.web-trace-meta { margin-left: 0.4rem; font-size: 0.75rem; }
+.web-trace-candidates { margin: 0.25rem 0 0; padding-left: 1rem; display: grid; gap: 0.15rem; }
+.web-trace-candidates li { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 </style>

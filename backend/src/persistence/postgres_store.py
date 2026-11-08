@@ -152,7 +152,7 @@ class Connection:
 
 def assert_schema(path):
     with engine_for(str(Path(path).resolve())).connect() as c:
-        if c.exec_driver_sql('SELECT version_num FROM alembic_version').scalar_one() not in {'p1_0001', REVISION, 'p3_0003', 'p3_0004'}:
+        if c.exec_driver_sql('SELECT version_num FROM alembic_version').scalar_one() not in {'p1_0001', REVISION, 'p3_0003', 'p3_0004', 'p3_0005', 'p3_0006'}:
             raise RuntimeError('PostgreSQL schema version mismatch; run migration')
 
 

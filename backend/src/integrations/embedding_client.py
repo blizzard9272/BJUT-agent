@@ -11,7 +11,10 @@ from dotenv import dotenv_values
 from integrations.llm_client import ENV_FILE
 from persistence.m62_budget import M62BudgetError, mark_uncertain, reserve_embedding, settle_request
 
-def _rag_budget():
+def _rag_budget(target=None):
+    if target is not None:
+        from persistence.rag_budget import RagBudget
+        return RagBudget(target)
     if not os.environ.get('BJUT_RAG_BUDGET_DB'):
         return None
     from persistence.rag_budget import RagBudget
@@ -37,6 +40,8 @@ class EmbeddingSettings:
     region: str = 'cn-beijing'
     base_url: str = BASE_URL
     min_similarity: float = 0.55
+    space_id: str = ''
+    source_scope: str = ''
 
     @classmethod
     def load(cls):
@@ -66,7 +71,10 @@ class EmbeddingSettings:
 
     def namespace(self):
         # Separate providers/regions/roles and preprocessing revisions, never secret values.
-        return json.dumps(['bailian-dense-v1',self.model,self.dimensions,self.region,self.base_url],separators=(',',':'))
+        values=['bailian-dense-v1',self.model,self.dimensions,self.region,self.base_url]
+        if self.space_id:
+            values.extend(['space',self.space_id,'source_scope',self.source_scope,'chunk-text-v1'])
+        return json.dumps(values,separators=(',',':'))
 
 
 def unit_vector(value, dimensions):
@@ -87,11 +95,22 @@ class EmbeddingReply:
 
 
 class EmbeddingClient:
-    def __init__(self, settings=None, transport=None):
+    def __init__(self, settings=None, transport=None, *, target=None):
         self.settings = settings or EmbeddingSettings.load()
         self.transport = transport
+        self.target = target
 
     def embed(self, texts, *, text_type):
+        texts=tuple(texts)  # Bind validation/accounting/wire to the same immutable strings.
+        if self.settings.space_id:
+            if self.target is None:
+                raise EmbeddingError('embedding_scope_missing')
+            from security.cloud_embedding import approved_send
+            with approved_send(self.target, texts, text_type, self.settings):
+                return self._embed(texts, text_type=text_type)
+        return self._embed(texts, text_type=text_type)
+
+    def _embed(self, texts, *, text_type):
         from security.data_domains import require_egress
         require_egress('embedding_document' if text_type == 'document' else 'embedding_query')
         if os.environ.get('BJUT_PROVIDER_CALLS_ALLOWED', 'true').lower() != 'true':
@@ -105,7 +124,7 @@ class EmbeddingClient:
         if (text_type not in {'query','document'} or not 1 <= len(texts) <= 10
                 or any(not isinstance(t,str) or not t.strip() or len(t.encode('utf-8')) > 8000 for t in texts)):
             raise EmbeddingError('embedding_input_limit')
-        rag = _rag_budget()
+        rag = _rag_budget(self.target)
         try:
             reservation = (rag.reserve('embedding', text_type, payload_bytes=sum(len(t.encode('utf-8')) for t in texts),
                                        units=len(texts), model=settings.model) if rag else
@@ -119,13 +138,16 @@ class EmbeddingClient:
             from agent.rag_steps import timeout_seconds, response_deadline
             with httpx.Client(timeout=httpx.Timeout(timeout_seconds(8),connect=min(3,timeout_seconds(8)),write=min(5,timeout_seconds(8)),pool=min(3,timeout_seconds(8))),follow_redirects=False,
                               trust_env=False,transport=self.transport) as client:
+                if settings.space_id:
+                    from security.cloud_embedding import validate_payload
+                    validate_payload(self.target,texts,text_type,settings)
                 require_egress('embedding_document' if text_type == 'document' else 'embedding_query')
                 with client.stream('POST',settings.base_url+'/services/embeddings/text-embedding/text-embedding',
                                    headers={'Authorization':'Bearer '+settings.api_key},
                                    json={'model':settings.model,'input':{'texts':texts},
                                          'parameters':{'text_type':text_type,'dimension':settings.dimensions,'output_type':'dense'}}) as response:
                     if response.status_code != 200:
-                        raise EmbeddingError('embedding_rate_limited' if response.status_code == 429 else 'embedding_unavailable')
+                        raise EmbeddingError({401:'embedding_auth_failed',403:'embedding_access_denied',429:'embedding_rate_limited'}.get(response.status_code,'embedding_unavailable'))
                     raw=bytearray()
                     with response_deadline(response):
                         for part in response.iter_bytes():

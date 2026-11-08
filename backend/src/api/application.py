@@ -127,6 +127,7 @@ class AgentAskInput(AskInput):
     thread_id: str | None = Field(default=None,pattern=r'^[a-f0-9]{32}$')
     request_id: str | None = Field(default=None,pattern=r'^[a-f0-9]{32}$')
     explicit_retry: bool = Field(default=False,strict=True)
+    web: bool = Field(default=False,strict=True)
 
 
 class AgentDocumentConsent(BaseModel):
@@ -338,6 +339,19 @@ def create_app(db_path: Path = DEFAULT_DB_PATH, *, model_client=None, import_ser
         from importlib.metadata import version
         orchestration={'engine':'langgraph-stategraph','state_version':1,'external_tracing':False,
             'versions':{name:version(name) for name in ['langgraph','langchain-core','langgraph-checkpoint-postgres']}}
+        if runtime_info and runtime_info.get('generation_mode')=='cloud':
+            from security.cloud_embedding import configuration as cloud_configuration, require_authorization
+            from integrations.llm_client import ModelError
+            cfg=cloud_configuration(db_path)
+            if cfg:
+                try:
+                    require_authorization(db_path)
+                    from security.cloud_scope import document_allowed
+                    current=all(document_allowed(db_path,get_document(db_path,int(ident)) or {}) for ident in cfg['documents'])
+                    granted=current and bool(cfg['documents'])
+                    actual['cloud_processing_authorization']={'granted':granted,'reason':None if granted else ('no_documents_authorized' if not cfg['documents'] else 'cloud_material_denied'),'purposes':cfg.get('purposes',{}),'documents':len(cfg['documents'])}
+                except ModelError as error:
+                    actual['cloud_processing_authorization']={'granted':False,'reason':error.code}
         return {'version': APP_VERSION, 'mode': 'application', **(runtime_info or {}), **actual,
             'data_space':policy(db_path),
             **({'orchestration':orchestration} if is_postgres(db_path) else {})}
@@ -549,7 +563,8 @@ def create_app(db_path: Path = DEFAULT_DB_PATH, *, model_client=None, import_ser
         if bool(request.request_id)!=bool(request.thread_id):
             raise HTTPException(status_code=422,detail={'code':'rag_request_unknown','message':'请求与会话标识须同时提供。'})
         return agent_ask(request.query,db_path,[item.model_dump() for item in request.history],
-            thread_id=request.thread_id,request_id=request.request_id,explicit_retry=request.explicit_retry)
+            thread_id=request.thread_id,request_id=request.request_id,explicit_retry=request.explicit_retry,
+            web=request.web)
 
     @application.post('/api/agent/requests', tags=['qa'])
     def prepare_agent_request(request: AgentAskInput) -> dict:

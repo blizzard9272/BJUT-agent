@@ -50,7 +50,7 @@ def policy(target):
         if exists is None:
             descriptor = json.loads(Path(target).read_text('utf-8'))
             revision=c.exec_driver_sql('SELECT version_num FROM alembic_version').scalar_one()
-            if revision in {'p3_0003','p3_0004'} or descriptor.get('data_domain') or descriptor.get('space_id'):
+            if revision in {'p3_0003','p3_0004','p3_0005','p3_0006'} or descriptor.get('data_domain') or descriptor.get('space_id'):
                 raise DomainDenied('space_policy_missing')
             return None
         row = c.exec_driver_sql('SELECT * FROM p3_space WHERE singleton=1').mappings().first()
@@ -89,7 +89,15 @@ def require_egress(kind, target=None, *, url=None):
     value = policy(target) if target else None
     code = None
     if value:
-        if value['data_domain'] == 'internal_simulated':
+        from security.cloud_scope import permits
+        from security.cloud_embedding import permits as permits_embedding
+        from security.web_scope import permits as permits_web
+        web = kind in {'firecrawl_search', 'firecrawl_read'} and permits_web(target)
+        if (kind == 'model' and permits(target)) or permits_embedding(target, kind):
+            pass  # Target- and payload-bound model capability; all other exits stay closed.
+        elif web:
+            pass  # Separate public-web capability: a model grant never funds a search.
+        elif value['data_domain'] == 'internal_simulated':
             code = 'internal_model_unconfigured' if kind == 'model' else 'space_egress_denied'
         elif not value['external_allowed']:
             code = 'space_egress_denied'

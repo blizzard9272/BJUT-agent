@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import httpx
+from integrations.llm_client import ModelError
 
 
 class PortalError(RuntimeError):
@@ -42,6 +43,11 @@ class PortalClient:
         self.token_file = self.private_dir / 'collector.token'
 
     def call(self, action: str, payload: dict | None = None, *, timeout: float = 900) -> dict:
+        import re
+        from security.portal_runtime import bridge_request
+        if not isinstance(action,str) or not re.fullmatch(r'[a-z][a-z0-9-]{0,79}',action):
+            raise PortalError('destination_scope_denied')
+        grant=bridge_request.set(self.base+'/v1/'+action)
         try:
             token = self.token_file.read_text('ascii').strip()
             with httpx.Client(trust_env=False, follow_redirects=False, timeout=timeout) as client:
@@ -57,6 +63,10 @@ class PortalClient:
             return value
         except PortalError:
             raise
+        except ModelError:
+            raise PortalError('destination_scope_denied') from None
         except (OSError, ValueError, TypeError, httpx.HTTPError):
             raise PortalError('collector_unavailable') from None
+        finally:
+            bridge_request.reset(grant)
 

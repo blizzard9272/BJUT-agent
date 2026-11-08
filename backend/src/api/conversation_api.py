@@ -32,6 +32,7 @@ class Prepare(BaseModel):
     query: str = Field(min_length=1, max_length=1000)
     thread_id: str | None = Field(default=None, pattern=r'^[a-f0-9]{32}$')
     client_token: str = Field(pattern=r'^[a-f0-9]{32}$')
+    web: bool = Field(default=False, strict=True)
 
 
 class Edit(BaseModel):
@@ -51,7 +52,7 @@ def make_router(target):
 
     @router.post('/requests')
     def prepare(body: Prepare) -> dict:
-        return checked(service.prepare, body.query, body.thread_id, body.client_token)
+        return checked(service.prepare, body.query, body.thread_id, body.client_token, body.web)
 
     @router.get('/{thread_id}/turns')
     def turns(thread_id: ID, before: Annotated[int | None, Query(ge=1)] = None,
@@ -74,5 +75,5 @@ def install(app, target):
     service.ready()
     app.include_router(make_router(target))
     # Guard legacy execution entry points too; removed conversations cannot run.
-    app.state.agent_prepare_request = lambda body: checked(service.prepare, body.query, body.thread_id)
-    app.state.agent_run_request = lambda body: checked(service.run, body.query, body.thread_id, body.request_id, body.explicit_retry)
+    app.state.agent_prepare_request = lambda body: checked(service.prepare, body.query, body.thread_id, None, getattr(body, 'web', False))
+    app.state.agent_run_request = lambda body: checked(service.run, body.query, body.thread_id, body.request_id, body.explicit_retry, getattr(body, 'web', None))

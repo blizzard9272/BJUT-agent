@@ -128,6 +128,11 @@ def build_index(db_path: Path = DEFAULT_DB_PATH, *, embedding_client=None) -> di
             with c:
                 c.execute('BEGIN IMMEDIATE')
                 documents = [dict(r) for r in c.execute("SELECT * FROM documents WHERE enabled=1 ORDER BY id")]
+                chunk_fields=('document_id','body','locator','context','document_fingerprint','tokens_json','page_number')
+                existing={}
+                old_rows=c.execute('SELECT * FROM chunks ORDER BY id').fetchall()
+                for old in old_rows:existing.setdefault(tuple(old[k] for k in chunk_fields),[]).append(old['id'])
+                next_chunk_id=max((row['id'] for row in old_rows),default=0)+1
                 manifest, prepared = {}, []
                 for document in documents:
                     fingerprint = source_fingerprint(document,db_path)
@@ -140,8 +145,16 @@ def build_index(db_path: Path = DEFAULT_DB_PATH, *, embedding_client=None) -> di
                                 number=unit['page_number']
                                 if number is not None:locator=f'第{number}页；'+locator
                                 prepared.append((document['id'],body,locator,context,fingerprint,json.dumps(terms,ensure_ascii=False),number))
+                numbered=[]
+                for values in prepared:
+                    retained=existing.get(tuple(values))
+                    if retained:ident=retained.pop(0)
+                    else:ident=next_chunk_id;next_chunk_id+=1
+                    numbered.append((ident,*values))
                 c.execute('DELETE FROM chunks')
-                c.executemany('INSERT INTO chunks(document_id,body,locator,context,document_fingerprint,tokens_json,page_number) VALUES(?,?,?,?,?,?,?)', prepared)
+                c.executemany('INSERT INTO chunks(id,document_id,body,locator,context,document_fingerprint,tokens_json,page_number) VALUES(?,?,?,?,?,?,?,?)', numbered)
+                if getattr(c,'dialect',None)=='postgresql':
+                    c.execute("SELECT setval(pg_get_serial_sequence('chunks','id'),COALESCE((SELECT max(id) FROM chunks),1),EXISTS(SELECT 1 FROM chunks))")
                 rows = c.execute('SELECT * FROM chunks ORDER BY id').fetchall()
                 built_at = datetime.now(timezone.utc).isoformat()
                 c.execute("UPDATE retrieval_state SET status='ready',version=?,manifest=?,checksum=?,built_at=?,error=NULL WHERE id=1",

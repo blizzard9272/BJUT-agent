@@ -12,7 +12,7 @@ from uuid import uuid4
 import psycopg
 from psycopg import sql
 
-from demo import exclusive
+from operation_lock import exclusive
 from p1_database import HOME, RUNTIME, PORT, PG_BIN, bootstrap, sha, validate_target_name, write_json
 
 
@@ -93,10 +93,13 @@ def _verify_archive(folder, connection):
     return {'all_equal':True,'tables':tables,'sequences':{k:list(v) for k,v in sequences.items()}}
 
 
-def restore_new(folder, name, *, home=None):
+def restore_new(folder, name, *, home=None, run_id=None):
     validate_target_name(name)
     folder=Path(folder).resolve()
     manifest=_check_backup(folder)
+    expected_run_id=manifest['budget']['run_id'] if run_id is None else run_id
+    if expected_run_id!=manifest['budget']['run_id']:
+        raise RuntimeError('Restore ledger identity mismatch')
     selected=Path(home).resolve() if home else HOME
     root=selected/'targets'/name
     target=root/'data/bjut.pg.json'
@@ -141,12 +144,11 @@ def restore_new(folder, name, *, home=None):
                 write_json(pending,descriptor)
                 from persistence.postgres_store import assert_schema, runtime_database
                 from persistence.rag_budget import RagBudget
-                from rag_demo import RUN_ID
                 assert_schema(pending)
                 runtime=runtime_database(pending)
                 if runtime['database']!=name or runtime['pgvector_version']!=manifest['runtime']['pgvector_version']:
                     raise RuntimeError('Restored database identity/extension mismatch')
-                if RagBudget(pending,RUN_ID).snapshot()!=manifest['budget']:
+                if RagBudget(pending,expected_run_id).snapshot()!=manifest['budget']:
                     raise RuntimeError('Restored ledger mismatch')
                 write_json(root/'restore-verification.json',verification|{'originals':originals,'ledger_equal':True,'runtime':runtime})
                 # A complete state plus the expected public descriptor are both

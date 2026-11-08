@@ -1,5 +1,0 @@
-{
-  "linux_executable": "/mnt/d/SoftwareProjects/BJUT-agent/work/P3_Intranet/Personal/AssetRuntime/office-root/opt/libreoffice26.2/program/soffice",
-  "library_path": "/mnt/d/SoftwareProjects/BJUT-agent/work/P3_Intranet/Personal/AssetRuntime/office-root/usr/lib/x86_64-linux-gnu",
-  "network_isolation": "unshare-root-net"
-}

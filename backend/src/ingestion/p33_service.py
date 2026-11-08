@@ -185,7 +185,7 @@ class PersonalService:
         self._scheduler_stop = threading.Event()
         self._scheduler: threading.Thread | None = None
 
-    def startup(self):
+    def startup(self, *, manage_collector=True, automatic_sync=True):
         from persistence.portal_store import init_schema
         init_schema(self.target)
         self.recover_runs()
@@ -201,16 +201,20 @@ class PersonalService:
             manager.repo.recover_interrupted()
         self.ensure_index()
         try:
-            self.runtime.start()
+            if manage_collector:self.runtime.start()
+            else:self.client.call('status',timeout=4)
             self.collector_startup_error = None
+        except PortalError as error:
+            self.collector_startup_error=error.code
         except RuntimeError as error:
             # The API can still serve uploaded local documents if the collector cannot bind.
             known = {'collector_dependency_missing', 'collector_not_owned', 'collector_port_unavailable',
                      'collector_update_stop_failed', 'collector_start_failed', 'collector_start_timeout'}
             self.collector_startup_error = str(error) if str(error) in known else 'collector_start_failed'
-        self._scheduler_stop.clear()
-        self._scheduler = threading.Thread(target=self._schedule_loop, name='p33-scheduler', daemon=True)
-        self._scheduler.start()
+        if automatic_sync:
+            self._scheduler_stop.clear()
+            self._scheduler = threading.Thread(target=self._schedule_loop, name='p33-scheduler', daemon=True)
+            self._scheduler.start()
 
     def ensure_index(self):
         from retrieval.search import IndexUnavailable, build_index, load_snapshot
@@ -298,6 +302,7 @@ class PersonalService:
                    'request_limit': 60, 'listed_count': 0, 'notices_read': 0,
                    'added': 0, 'updated': 0, 'unchanged': 0, 'request_count': 0}
         started = False
+        stage='capture'
         try:
             store.start_run(self.target, run_id, 'manual', [category])
             started = True
@@ -314,19 +319,23 @@ class PersonalService:
                 raise PortalError('notice_structure_unrecognized')
             notice['url'] = validate_portal_url(notice['url'], self.home / 'private')
             summary.update(listed_count=1, notices_read=1)
+            stage='store'
             outcome = self.save_notice_with_assets(notice, run_id)
             summary[outcome] += 1
             # Reuse valid chunks for unchanged content, including after restart.
+            stage='index'
             if outcome in {'added', 'updated'}:
                 from retrieval.search import build_index
                 index_state = build_index(self.target)
             else:
                 index_state = self.ensure_index()
+            stage='verify_stored'
             row = store.notice_for_url(self.target, notice['url'])
             document = store.get_notice(self.target, row['document_id'])
             if document['body'] != notice['body'] or document['title'] != notice['title']:
                 raise PortalError('notice_structure_unrecognized')
             summary['error_code'] = 'single_notice_scope'
+            stage='finish'
             store.finish_run(self.target, run_id, 'incomplete', summary)
             return {'kind': 'p33_single_notice', 'run_id': run_id, 'document_id': row['document_id'],
                     'outcome': outcome, 'stored_matches_read': True,
@@ -338,6 +347,15 @@ class PersonalService:
                     'attachments_imported': 0, 'attachment_links': len(notice.get('attachments') or []),
                     'category_coverage_complete': False}
         except Exception as error:
+            # Fixed metadata only: never persist source bodies, URLs or raw
+            # exception strings while diagnosing a failed single-notice import.
+            diagnostic={'run_id':run_id,'stage':stage,'exception_type':type(error).__name__}
+            candidate=getattr(error,'code',None)
+            if isinstance(candidate,str) and candidate.replace('_','').isascii() and candidate.replace('_','').isalpha():diagnostic['code']=candidate
+            try:
+                path=self.home/'private'/'single-notice-failures.jsonl'
+                with path.open('a',encoding='utf-8') as stream:stream.write(json.dumps(diagnostic)+'\n')
+            except OSError:pass
             if started:
                 summary['error_code'] = error.code if isinstance(error, PortalError) else 'single_notice_import_failed'
                 if isinstance(error, sqlite3.DatabaseError):

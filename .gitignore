@@ -163,3 +163,31 @@
 *.key
 
 /configs/*local*
+
+# Stage 3 source checkpoint: development evidence stays local.
+/work/
+/tools/
+**/tests/
+**/fixtures/
+/backend/test_*.py
+/docs/**/*.py
+/docs/maintenance/*
+/scripts/ops/*
+!/scripts/ops/README.md
+!/scripts/ops/asset_backup.py
+!/scripts/ops/close_interrupted.py
+!/scripts/ops/cloud_admin.py
+!/scripts/ops/cloud_daily_consent_schema.py
+!/scripts/ops/local_services.py
+!/scripts/ops/operation_lock.py
+!/scripts/ops/p1_database.py
+!/scripts/ops/p1_restore.py
+!/scripts/ops/p2_database.py
+!/scripts/ops/p3_database.py
+!/scripts/ops/p33_setup_retrieval_models.py
+!/scripts/ops/p33_target_init.py
+!/scripts/ops/upgrade_assets.py
+!/scripts/ops/upgrade_conversations.py
+!/scripts/ops/upgrade_processing.py
+!/scripts/ops/web_migrate.py
+!/scripts/ops/web_service.py

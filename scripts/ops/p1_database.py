@@ -38,7 +38,7 @@ def bootstrap():
 
 def create_target(name, *, home=None):
     validate_target_name(name)
-    from demo import exclusive
+    from operation_lock import exclusive
     selected=Path(home).resolve() if home else HOME
     with exclusive(selected/'.target-locks'/(name+'.lock')):
         return _create_target(name,home=selected)
@@ -114,7 +114,7 @@ def target_manifest(target):
     return result
 
 def import_snapshot(target,source):
-    from demo import exclusive
+    from operation_lock import exclusive
     with exclusive(Path(target).parent/'.in-use.lock'):
         return _import_snapshot(target,source)
 

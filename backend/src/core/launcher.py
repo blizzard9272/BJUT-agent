@@ -75,8 +75,13 @@ def clean_environment() -> dict:
     env.update({'PYTHONUTF8': '1', 'PYTHONIOENCODING': 'utf-8'})
     for name in ('BJUT_SOURCE_ROOT','BJUT_RUNTIME_ROOT','BJUT_RUNTIME_FILE','BJUT_FRONTEND_DIST','BJUT_COLLECTOR_ROOT','BJUT_PARSER_ROOT','BJUT_PARSER_SOURCE_ROOT','BJUT_VERSION_FILE'):
         env[name] = os.environ[name]
-    for name in ('BJUT_COLLECTOR_PORT','BJUT_PROXY_PORT','BJUT_DOC_WSL_DISTRIBUTION'):
+    for name in ('BJUT_COLLECTOR_PORT','BJUT_PROXY_PORT','BJUT_DOC_WSL_DISTRIBUTION',
+                 'BJUT_CLOUD_POLICY_FILE','BJUT_WEB_POLICY_FILE','BJUT_ENV_FILE','BJUT_PROVIDER_CALLS_ALLOWED','BJUT_EXPERIMENTAL_CLOUD_DAILY'):
         if os.environ.get(name):env[name]=os.environ[name]
+    if os.environ.get('BJUT_CLOUD_POLICY_FILE'):
+        cloud = json.loads(Path(os.environ['BJUT_CLOUD_POLICY_FILE']).read_text('utf-8'))
+        if cloud.get('credential_source') == 'process_environment' and os.environ.get('DASHSCOPE_API_KEY'):
+            env['DASHSCOPE_API_KEY'] = os.environ['DASHSCOPE_API_KEY']
     return env
 
 
@@ -106,6 +111,19 @@ def start():
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
         try: probe.bind(('127.0.0.1', port))
         except OSError: raise RuntimeError('port_in_use_not_owned') from None
+    from security.cloud_scope import configuration, settings
+    cloud_mode = runtime.get('generation_mode', 'local') == 'cloud'
+    cloud = configuration(Path(runtime['target']))
+    if bool(cloud) != cloud_mode:
+        raise RuntimeError('generation_mode_policy_mismatch')
+    if cloud_mode:
+        settings(Path(runtime['target']))  # No paid probe, no local generation dependency.
+    else:
+        local_preflight(runtime)
+    return spawn(runtime, port)
+
+
+def local_preflight(runtime):
     from integrations.local_model import verify_model, ENDPOINT, MODEL
     from persistence.postgres_store import engine_for
     target = Path(runtime['target'])
@@ -122,6 +140,9 @@ def start():
     from integrations.local_retrieval import verify_embedding_model
     verify_embedding_model()
     # Hybrid QA uses the existing Ollama embedding model, with no CPU reranker.
+
+
+def spawn(runtime, port):
     flags = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
     IDENTITY.parent.mkdir(parents=True, exist_ok=True)
     with (IDENTITY.parent / 'server.log').open('ab') as log:
@@ -185,6 +206,6 @@ if __name__ == '__main__':
         if action not in {'start', 'stop', 'status'}: raise RuntimeError('action_invalid')
         raise SystemExit({'start': start, 'stop': stop, 'status': status}[action]())
     except Exception as error:
-        code = str(error) if str(error) and str(error).isascii() else 'launcher_error'
+        code = getattr(error, 'code', None) or (str(error) if str(error) and str(error).isascii() else 'launcher_error')
         print(json.dumps({'error_code': code}))
         raise SystemExit(1)

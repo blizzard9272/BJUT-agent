@@ -18,6 +18,7 @@ import { classifyNavigationFailure } from './failure-policy.mjs';
 import { browserNetworkArgs } from './host-resolver-policy.mjs';
 import { inspectCategoryFrame, locateCategoryElement } from './category-adapter.mjs';
 import { replayDemonstratedEntry } from './demonstrated-entry.mjs';
+import { requestLimit } from './runtime-budget.mjs';
 import { clickAndReadScriptNotice, noticeDetailSource } from './script-notice-entry.mjs';
 import { homogeneousCategoryList, rowsMatchBoundMoreTransition, readNoticeBatch,
   locateCategoryMoreDom, resumeCursorForUnreadItem } from './notice-batch.mjs';
@@ -1437,7 +1438,7 @@ async function readNotice(id) {
 
 async function withBudget(request, work) {
   if (currentBudget) throw Object.assign(new Error('busy'), { code: 'collector_busy' });
-  currentBudget = { limit: Math.max(1, Math.min(10000, Number(request.requestLimit || 400))), requests: 0,
+  currentBudget = { limit: requestLimit(request.requestLimit), requests: 0,
     exceeded: false, cancelled: false, pdfBytes: 0, pdfCount: 0,
     delayMs: Math.max(250, Math.min(10000, Number(request.delayMs || 1000))),
     trimAssets: request.trimAssets === true, deadlineAt: Number(request.deadlineAt) || Infinity,
@@ -1617,6 +1618,7 @@ async function dispatch(action, body = {}) {
     });
   }
   if (action === 'connect') {
+    return withBudget(body, async () => {
     try { await launch(); }
     catch (error) { lastFailure = browserLaunchDiagnostic(error); return { connected: false, login_required: false, error: 'browser_launch_failed', reason: lastFailure, browser_open: false }; }
     let status;
@@ -1628,6 +1630,7 @@ async function dispatch(action, body = {}) {
     }
     return { ...status, browser_open: Boolean(context), pending_destinations: [...pendingDestinations.values()],
       proxy_metrics: proxyMetricsSnapshot() };
+    });
   }
   if (action === 'inspect-structure') {
     const inspection = await inspectStructure();
@@ -1666,6 +1669,7 @@ async function dispatch(action, body = {}) {
       pending_destinations: [...pendingDestinations.values()], proxy_metrics: proxyMetricsSnapshot() };
   }
   if (action === 'verify') {
+    return withBudget(body, async () => {
     if (!context) return { connected: false, login_required: false, reason: 'browser_disconnected', browser_open: false,
       proxy_metrics: proxyMetricsSnapshot() };
     try { await gotoPortal(); return { connected: true, login_required: false, reason: null,
@@ -1673,6 +1677,7 @@ async function dispatch(action, body = {}) {
     catch (error) { const code = error?.code || 'portal_unavailable'; return { connected: false, login_required: code === 'login_required',
       browser_open: true, reason: code, stage: error?.stage || null,
       pending_destinations: [...pendingDestinations.values()], proxy_metrics: proxyMetricsSnapshot() }; }
+    });
   }
   if (action === 'approve-destination') {
     const result = await approveDestination(String(body.destination_id || ''));
@@ -1814,7 +1819,7 @@ async function dispatch(action, body = {}) {
     const selectedIndex = body.index === undefined ? 0 : body.index;
     if (!category || !categories.includes(category) || !Number.isInteger(selectedIndex) || selectedIndex < 0 || selectedIndex > 999)
       return { error: 'notice_structure_unrecognized' };
-    return withBudget({ requestLimit: 60, delayMs: 250 }, async () => {
+    return withBudget({ requestLimit: 60, delayMs: 250, deadlineAt: Date.now() + 60000 }, async () => {
       const p = await ensurePage();
       const identity = await authenticatedPortalCheck(p, { requirePortalHost: true });
       if (!identity.connected) return { error: identity.reason };

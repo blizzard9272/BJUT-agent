@@ -21,6 +21,16 @@ def create_app():
         raise RuntimeError('personal_budget_run_missing')
     os.environ['BJUT_RAG_RUN_ID'] = budget_run_id
     target = Path(runtime['target']).resolve()
+    cloud_mode = runtime.get('generation_mode', 'local') == 'cloud'
+    if runtime.get('generation_mode', 'local') not in {'local', 'cloud'}:
+        raise RuntimeError('generation_mode_invalid')
+    from security.cloud_scope import configuration, settings
+    cloud = configuration(target)
+    if bool(cloud) != cloud_mode:
+        raise RuntimeError('generation_mode_policy_mismatch')
+    cloud_settings = settings(target) if cloud_mode else None
+    from security.portal_runtime import configuration as portal_configuration
+    portal_access=portal_configuration(runtime,cloud_mode=cloud_mode)
     run_dir = paths.state / 'runs' / ('server-' + datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ'))
     run_dir.mkdir(parents=True, exist_ok=True)
 
@@ -32,7 +42,10 @@ def create_app():
     if url.host != '127.0.0.1' or url.database != database['database']:
         raise RuntimeError('personal_database_route_mismatch')
     from core.paths import collector_ports
-    install_network_guard(run_dir / 'network.jsonl', database_port=url.port or 5432, collector_port=collector_ports()[0])
+    install_network_guard(run_dir / 'network.jsonl', database_port=url.port or 5432, collector_port=collector_ports()[0],
+        cloud_endpoint=cloud_settings.base_url if cloud_mode else None,
+        embedding_endpoint=(cloud['embedding']['base_url']+'/services/embeddings/text-embedding/text-embedding'
+                            if cloud and cloud.get('embedding') else None),portal_enabled=portal_access['enabled'])
 
     from agent.personal_graph import install as install_personal_graph, bind_service
     install_personal_graph()
@@ -56,7 +69,7 @@ def create_app():
                         'answer_contract': 3,
                         'context_max_bytes': 2400, 'request_context': 'immutable_snapshot'},
                     'external_allowed': False, 'embedding_provider_calls': False,
-                    'portal_tools': True, 'portal_private_state': 'local_only',
+                    'portal_tools': portal_access['enabled'], 'portal_private_state': 'local_only',
                     'retrieval_pipeline': {'version': 'p33-grounded-hybrid-v4',
                         'keyword': 'bm25plus', 'embedding': 'qwen3-embedding:0.6b',
                         'embedding_dimensions': 1024, 'fusion': 'rrf_document_k60',
@@ -64,8 +77,39 @@ def create_app():
                         'parent_read': 'whole_short_source_or_related_sections', 'answer_context_tokens': 8192,
                         'max_output_tokens': 1800, 'max_request_seconds': 300,
                         'generation_schema': 'bounded-citations-v1'}}
+    runtime_info['portal_access']=portal_access
+    runtime_info['portal_collection_enabled']=portal_access['enabled']
     app = shared_app(target, frontend_dist=paths.frontend, runtime_info=runtime_info)
+    if cloud_mode:
+        runtime_info.update(generation_mode='cloud', model=cloud_settings.model, local_model_only=False,
+                            portal_tools=False, cloud_scope='explicit_authorized' if cloud.get('deployment')=='managed_local' else 'public_synthetic_only')
+        runtime_info['portal_access']=portal_access
+        runtime_info['portal_collection_enabled']=portal_access['enabled']
+        runtime_info['cloud_processing']='explicit_content_consent_only'
+        runtime_info['retrieval_pipeline'].update(keyword='bm25plus', embedding=None,
+            version='cloud-approved-bm25-v1', max_output_tokens=900, answer_context_tokens=None,
+            max_payload_bytes=60000, request_timeout_seconds=cloud.get('request_timeout_seconds',30))
+        if cloud.get('embedding'):
+            from security.cloud_embedding import settings_for as embedding_settings
+            embedding_settings(target)  # Configuration only; never an automatic cloud probe/rebuild.
+            runtime_info.update(embedding_provider_calls=True,cloud_batch_id=cloud['batch_id'])
+            runtime_info['retrieval_pipeline'].update(version='cloud-hybrid-v1',embedding=cloud['embedding']['model'],
+                embedding_dimensions=cloud['embedding']['dimensions'],retrieval_mode=cloud.get('retrieval_mode','hybrid'))
     app.version=version
+    if cloud_mode:
+        from fastapi import Header, HTTPException
+        import hmac, secrets, signal, threading
+        control_token = paths.state / 'private' / 'collector.token'
+        control_token.parent.mkdir(parents=True, exist_ok=True)
+        if not control_token.exists():
+            control_token.write_text(secrets.token_urlsafe(48), encoding='ascii')
+
+        @app.post('/api/p33/control/shutdown', include_in_schema=False)
+        def cloud_shutdown(token: str | None = Header(default=None, alias='X-P33-Control-Token')):
+            if not token or not hmac.compare_digest(token, control_token.read_text('ascii').strip()):
+                raise HTTPException(status_code=403, detail={'code':'control_denied'})
+            threading.Timer(.25, lambda: os.kill(os.getpid(), signal.SIGTERM)).start()
+            return {'stopping': True}
     app.include_router(make_router(service, target))
     from api.asset_api import make_router as make_asset_router, install_read_guard
     app.include_router(make_asset_router(service.assets))
@@ -80,6 +124,13 @@ def create_app():
             self.application = application
 
         async def __call__(self, scope, receive, send):
+            if cloud_mode and not portal_access['enabled'] and scope['type'] == 'http':
+                path = scope.get('path', '')
+                # This batch is a fixed, reviewed corpus; no capture/import/consent writes.
+                permitted_write = path in {'/api/agent/ask', '/api/agent/requests', '/api/p33/conversations/requests', '/api/p33/control/shutdown'}
+                if scope['method'] not in {'GET','HEAD','OPTIONS'} and not permitted_write and not path.startswith('/api/p33/conversations/'):
+                    from starlette.responses import JSONResponse
+                    return await JSONResponse({'detail':{'code':'cloud_scope_denied','message':'隔离云试用仅允许本批次资料问答。'}},status_code=403)(scope,receive,send)
             async def secure_send(message):
                 if scope['type'] == 'http' and message['type'] == 'http.response.start':
                     headers = list(message.get('headers', []))
@@ -101,11 +152,17 @@ def create_app():
     @asynccontextmanager
     async def personal_lifespan(application):
         async with original_lifespan(application):
-            service.startup()
+            if cloud_mode and not portal_access['enabled']:
+                service.ensure_index()
+            else:
+                service.startup(manage_collector=portal_access['manage_process'],automatic_sync=portal_access['automatic_sync'])
             try:
                 yield
             finally:
-                service.shutdown()
+                if cloud_mode and not portal_access['enabled']:
+                    service.assets.close()
+                else:
+                    service.shutdown()
 
 
     app.router.lifespan_context = personal_lifespan

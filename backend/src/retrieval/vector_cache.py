@@ -12,6 +12,17 @@ from persistence.storage import connect
 LOCK = RLock()  # Coalesce same-process concurrent query/index misses without holding SQLite locks over HTTP.
 
 
+def retain_version_vectors(target):
+    """Experimental cloud namespaces retain immutable old versions for rollback/audit.
+
+    Stale index state and exact fingerprint keys still make them unsearchable as
+    current evidence. Local deployments keep their existing invalidation policy.
+    """
+    from security.cloud_scope import configuration
+    cloud=configuration(target)
+    return bool(cloud and cloud.get('version')==2)
+
+
 def digest(value):
     return sha256(json.dumps(value,ensure_ascii=False,separators=(',',':')).encode('utf-8')).hexdigest()
 
@@ -58,10 +69,14 @@ def store_vector(c, namespace, kind, key, vector):
         save_vector(c,namespace,kind,key,value,digest([namespace,kind,key,value]),vector)
 
 
-def sync_index(db_path, rows, documents, source_checksum, client=None):
+def sync_index(db_path, rows, documents, source_checksum, client=None, *, max_batches=None):
     """Keep successful bounded batches for retry; only complete snapshots are semantic-searchable."""
+    if max_batches is not None and (type(max_batches) is not int or max_batches < 1):
+        raise ValueError('max_batches must be a positive integer')
     from security.data_domains import require_egress
-    require_egress('embedding_document', db_path)
+    from security.cloud_scope import configuration
+    cloud=configuration(db_path)
+    if not (cloud and cloud.get('embedding')):require_egress('embedding_document', db_path)
     client=client or EmbeddingClient()
     settings=client.settings
     settings.validate()
@@ -73,7 +88,8 @@ def sync_index(db_path, rows, documents, source_checksum, client=None):
                 c.execute('''INSERT INTO embedding_index_state VALUES(?,?,?,NULL) ON CONFLICT(namespace)
                     DO UPDATE SET status=excluded.status,source_checksum=excluded.source_checksum,error=NULL''',(namespace,'building',source_checksum))
             from security.rag_consent import document_allowed
-            allowed={ident:document_allowed(db_path,document) for ident,document in documents.items()}
+            allowed={ident:(not (cloud and cloud.get('embedding')) or str(ident) in cloud['documents'])
+                     and document_allowed(db_path,document) for ident,document in documents.items()}
             eligible_rows=[row for row in rows if allowed[row['document_id']]]
             missing=[]
             with closing(connect(db_path)) as c:
@@ -83,14 +99,19 @@ def sync_index(db_path, rows, documents, source_checksum, client=None):
                     except EmbeddingError:cached=None
                     if cached is None:missing.append((key,chunk_text(row,documents[row['document_id']])))
             calls,total=0,0
-            for start in range(0,len(missing),10):
-                batch=missing[start:start+10]
+            pending=missing if max_batches is None else missing[:max_batches*10]
+            for start in range(0,len(pending),10):
+                batch=pending[start:start+10]
                 reply=client.embed([text for _,text in batch],text_type='document')
                 if len(reply.vectors)!=len(batch):raise EmbeddingError('embedding_invalid_response')
                 vectors=[unit_vector(v.tolist() if isinstance(v,np.ndarray) else v,settings.dimensions) for v in reply.vectors]
                 with closing(connect(db_path)) as c,c:
                     for (key,_),vector in zip(batch,vectors):store_vector(c,namespace,'document',key,vector)
                 calls+=1;total+=reply.usage.get('total_tokens',0)
+            if len(pending)<len(missing):
+                return {'status':'building','requests':calls,'total_tokens':total,
+                        'embedded_chunks':len(pending),'remaining_chunks':len(missing)-len(pending),
+                        'skipped_unapproved_chunks':len(rows)-len(eligible_rows)}
             # A concurrent import/rebuild must never bless a different snapshot.
             with closing(connect(db_path)) as c,c:
                 state=c.execute('SELECT status,checksum FROM retrieval_state WHERE id=1').fetchone()
@@ -108,13 +129,18 @@ def sync_index(db_path, rows, documents, source_checksum, client=None):
 
 def semantic_scores(query, db_path, rows, source_checksum, client=None):
     from security.data_domains import require_egress
-    require_egress('embedding_query', db_path)
+    from security.cloud_scope import configuration
+    cloud=configuration(db_path)
+    if not (cloud and cloud.get('embedding')):require_egress('embedding_query', db_path)
     client=client or EmbeddingClient()
     settings=client.settings
     settings.validate()
     namespace=settings.namespace()
     init_schema(db_path)
     # Require both complete state and every exact binding; invalid source checks happen upstream first.
+    if cloud and cloud.get('version')==2:
+        from security.cloud_embedding import validate_payload
+        validate_payload(db_path,[query],'query',settings)
     with closing(connect(db_path)) as c:
         state=c.execute('SELECT * FROM embedding_index_state WHERE namespace=?',(namespace,)).fetchone()
         if not state or state['status']!='ready' or state['source_checksum']!=source_checksum:
@@ -124,13 +150,14 @@ def semantic_scores(query, db_path, rows, source_checksum, client=None):
     with closing(connect(db_path)) as c:
         documents={r['id']:dict(r) for r in c.execute('SELECT * FROM documents')}
     eligible_rows=[]
-    allowed={ident:document_allowed(db_path,document) for ident,document in documents.items()}
+    allowed={ident:(not (cloud and cloud.get('embedding')) or str(ident) in cloud['documents'])
+             and document_allowed(db_path,document) for ident,document in documents.items()}
     for row in rows:
         doc=documents.get(row['document_id'])
         if doc is not None and allowed[row['document_id']]: eligible_rows.append(row)
     from persistence.postgres_store import is_postgres
     pg=is_postgres(db_path)
-    if not pg:
+    if not pg or (cloud and cloud.get('embedding')):
         with closing(connect(db_path)) as c:
             vectors=[read_vector(c,namespace,'document',chunk_key(r),settings.dimensions) for r in eligible_rows]
         if any(v is None for v in vectors):raise EmbeddingError('embedding_index_incomplete')

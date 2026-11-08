@@ -36,7 +36,6 @@ def require_personal(target):
 
 def backup(target,destination):
     from sqlalchemy.engine import make_url
-    import p1_demo
     from p1_database import PG_BIN
     target=Path(target).resolve();destination=Path(destination).resolve();require_personal(target)
     before=metadata(target);raw_root=asset_store.root(target);raw_before=inventory(raw_root) if raw_root.exists() else {}
@@ -63,18 +62,16 @@ def checked_bundle(bundle):
     return value
 
 def restore(bundle,name,destination_home):
-    import rag_demo,p1_demo
     from p1_restore import restore_new
     bundle=Path(bundle).resolve();manifest=checked_bundle(bundle)
     core=json.loads((bundle/'database/manifest.json').read_text('utf-8'))
     run_id=core['budget']['run_id']
     if not run_id.startswith('P33-'):raise RuntimeError('asset_personal_scope_required')
     destination_home=Path(destination_home).resolve();(destination_home/'targets').mkdir(parents=True,exist_ok=True)
-    # Existing personal restoration uses the same run-id binding; preserve ledger checks.
-    previous=(rag_demo.RUN_ID,p1_demo.RUN_ID);rag_demo.RUN_ID=p1_demo.RUN_ID=run_id
+    # Bind ledger validation explicitly without importing demo environments.
     target=None
     try:
-        target=restore_new(bundle/'database',name,home=destination_home)
+        target=restore_new(bundle/'database',name,home=destination_home,run_id=run_id)
         pending=target.with_name('.asset-restore.pg.json')
         target.replace(pending)  # Hide the candidate until assets are independently verified.
         shutil.copytree(bundle/'assets',pending.parent/'assets')
@@ -92,7 +89,6 @@ def restore(bundle,name,destination_home):
         if target is not None:
             state_path=target.parent.parent/'restore-state.json';state=json.loads(state_path.read_text('utf-8'));state['status']='failed';state['asset_verification']='failed';write(state_path,state)
         raise
-    finally:rag_demo.RUN_ID,p1_demo.RUN_ID=previous
 
 if __name__=='__main__':
     import argparse

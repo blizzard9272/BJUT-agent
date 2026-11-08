@@ -116,11 +116,15 @@ class CollectorRuntime:
 
     @staticmethod
     def _listener_open(port):
+        from security.portal_runtime import bridge_request
+        grant=bridge_request.set(f'http://127.0.0.1:{port}/v1/status')
         try:
             with socket.create_connection(('127.0.0.1', port), timeout=.2):
                 return True
         except OSError:
             return False
+        finally:
+            bridge_request.reset(grant)
 
     def _pid_matches(self, identity: dict) -> bool:
         try:

@@ -14,6 +14,10 @@ MODEL='qwen3:4b-instruct-2507-q4_K_M'
 _single=threading.Lock()
 
 def route(target):
+    from security.cloud_scope import configuration
+    cloud = configuration(target)
+    if cloud:
+        return dict(cloud, generation_mode='cloud')
     from security.data_domains import local_only
     if not local_only(target):return None
     with engine_for(str(target)).connect() as c:
@@ -32,6 +36,9 @@ def require_model(target):
     require_egress('model',target)
 
 def evidence_allowed(target,document):
+    from security.cloud_scope import configuration, document_allowed
+    if configuration(target):
+        return document_allowed(target, document)
     # Local evidence permission is distinct from permission to send to a cloud.
     from security.data_domains import local_only, require_simulated
     if local_only(target) and route(target):
@@ -45,6 +52,8 @@ class LocalSettings:
     model: str=MODEL
 
 def settings_for(target):
+    from security.cloud_scope import configuration, settings
+    if configuration(target):return settings(target)
     if route(target):return LocalSettings()
     from integrations.llm_client import Settings
     return Settings.load()
@@ -86,6 +95,13 @@ def snapshot(target):
             'uncertain':sum(r['status']!='settled' for r in rows),'calls':rows}
 
 def call(target,messages,choice,json_mode,schemas):
+    from security.cloud_scope import configuration, approved_send, settings
+    if configuration(target):
+        from agent.rag_agent import _model_call
+        from persistence.rag_budget import RagBudget
+        with approved_send(target, messages):
+            return _model_call(settings(target), RagBudget(target), messages, choice,
+                               json_mode=json_mode, tools_enabled=bool(schemas), tool_definitions=schemas)
     config=route(target)
     if not config:raise ModelError('internal_model_unconfigured')
     step=current_step.get()

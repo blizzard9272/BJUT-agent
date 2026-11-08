@@ -15,7 +15,7 @@ from persistence.postgres_store import configuration
 from agent.rag_steps import current_step
 
 STATE_VERSION=1
-MAX_THREADS=128
+MAX_THREADS=150
 MAX_REQUESTS_PER_THREAD=32
 MAX_EVENTS_PER_REQUEST=96
 CHECKPOINT_TABLES={'checkpoints','checkpoint_blobs','checkpoint_writes','checkpoint_migrations'}
@@ -45,7 +45,7 @@ def assert_ready(target):
     with connect(target) as c:
         version=c.execute('SELECT version_num FROM alembic_version').fetchone()['version_num']
         tables={r['table_name'] for r in c.execute("SELECT table_name FROM information_schema.tables WHERE table_schema='public'")}
-        if version not in {'p2_0002','p3_0003','p3_0004'} or not CHECKPOINT_TABLES.issubset(tables):
+        if version not in {'p2_0002','p3_0003','p3_0004','p3_0005','p3_0006'} or not CHECKPOINT_TABLES.issubset(tables):
             raise RuntimeError('P2 state migration required; run tools/p2_database.py upgrade explicitly')
         applied=[row['v'] for row in c.execute('SELECT v FROM checkpoint_migrations ORDER BY v')]
         if applied!=list(range(len(PostgresSaver.MIGRATIONS))):
