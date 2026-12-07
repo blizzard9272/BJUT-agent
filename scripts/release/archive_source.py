@@ -29,9 +29,6 @@ REQUIRED = {
     'scripts/ops/asset_backup.py', 'scripts/ops/local_services.py',
     'configs/deployment.example.json', 'docs/SETUP.md', 'docs/ARCHITECTURE.md',
     'docs/TESTING.md', 'scripts/release/archive_source.py',
-    'backend/tests/conftest.py', 'backend/tests/test_source_archive.py',
-    'backend/tests/personal/test_conversations.py',
-    'services/portal-collector/tests/runtime-budget.test.mjs',
 }
 
 PRIVATE_PROBES = (
@@ -88,7 +85,7 @@ def allowed_source(relative):
     if len(parts) == 1:
         return parts[0] in {'.gitignore', '.gitattributes', 'AGENTS.md', 'README.md', 'VERSION', 'CHANGELOG.md'}
     if parts[0] == 'backend':
-        return parts[1] in {'src', 'migrations', 'tests', 'seed'} or relative in {
+        return parts[1] in {'src', 'migrations', 'seed'} or relative in {
             'backend/.gitignore', 'backend/.env.example', 'backend/pyproject.toml',
             'backend/requirements.txt', 'backend/requirements.lock.txt',
             'backend/requirements-test.txt', 'backend/README.md'}
@@ -97,7 +94,7 @@ def allowed_source(relative):
             '.gitignore', 'index.html', 'package.json', 'package-lock.json', 'vite.config.js', 'README.md'}
     if parts[0] == 'services' and len(parts) > 2:
         return (parts[1] in {'portal-collector', 'document-parser'} and
-                (parts[2] in {'src', 'tests'} or parts[2] in {'package.json', 'package-lock.json',
+                (parts[2] in {'src'} or parts[2] in {'package.json', 'package-lock.json',
                  'README.md', 'requirements.lock.txt', 'office-runtime.example.json'}))
     return parts[0] in {'scripts', 'docs', 'configs'}
 

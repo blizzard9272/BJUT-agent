@@ -3,6 +3,12 @@ $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 Push-Location $root
 try {
+    if (-not (Test-Path (Join-Path $root 'backend/tests/conftest.py'))) {
+        throw 'Backend regression suite is maintained locally and is not included in the published source. See docs/TESTING.md for public checks.'
+    }
+    if (-not $BackendOnly -and -not (Test-Path (Join-Path $root 'services/portal-collector/tests'))) {
+        throw 'Collector regression suite is maintained locally and is not included in the published source. See docs/TESTING.md for public checks.'
+    }
     $temporary = Join-Path $root 'var/test-results/tmp'
     New-Item -ItemType Directory -Path $temporary -Force | Out-Null
     $previousTemp = $env:TEMP

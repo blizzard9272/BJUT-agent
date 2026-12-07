@@ -25,7 +25,7 @@ start 校验数据库与进程身份后启动后端；stop 只停止自有应用
 
 完整产品还需预先准备 PostgreSQL/pgvector、数据库凭据与目标描述、core/cloud 迁移、个人资料空间、运行/云授权/联网策略和独立解析器环境。数据库工具为 `scripts/ops/p1_database.py`、`p2_database.py`、`p3_database.py`；升级由 `upgrade_*.py` 提供；云迁移与授权由 `cloud_admin.py` 提供。操作前查看帮助并明确目标。当前没有将全套初始化封装成一键新机部署。
 
-新克隆可复现离线回归和前端构建；完整个人环境不能只复制示例 JSON 后启动。仓库不含原作者的数据库、云授权凭据或门户登录态。
+新克隆可执行前端构建与源码检查；完整回归套件保留在开发环境，不随当前源码发布。完整个人环境不能只复制示例 JSON 后启动。仓库不含原作者的数据库、云授权凭据或门户登录态。
 
 解析器单独安装：设置 `BJUT_PYTHON`、`BJUT_PARSER_SOURCE_ROOT` 和全新的 `BJUT_PARSER_ROOT`，执行 `scripts/setup/parser.ps1`。已有安装只执行 `-CheckOnly`。
 

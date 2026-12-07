@@ -2,6 +2,8 @@
 
 ## 离线回归
 
+后端与采集器测试套件、合成夹具保留在开发者本机，不随当前源码发布。下列回归命令适用于具备完整测试套件的开发环境；公开克隆不包含这些文件，脚本会明确提示缺失，不将未运行的测试计为通过。
+
 ```powershell
 .\scripts\test.ps1 -Python .\backend\.venv\Scripts\python.exe
 # 仅后端
@@ -19,6 +21,13 @@
 真实采集要求本人登录，不自动在已有门户账号上反复采集。DOC 转换、外部网站可达性和全库模型质量需分别验证，构建和离线回归不能代替这些结果。
 
 ## 源码检查与归档
+
+公开克隆可安装运行依赖后执行前端构建与源码检查，无需私有语料或本机测试套件：
+
+```powershell
+npm --prefix frontend ci
+npm --prefix frontend run build
+```
 
 ```powershell
 python scripts/release/archive_source.py --check

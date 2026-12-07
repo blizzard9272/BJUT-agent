@@ -15,7 +15,6 @@
 /backend/*
 !/backend/src/
 !/backend/migrations/
-!/backend/tests/
 !/backend/seed/
 !/backend/.gitignore
 !/backend/.env.example
@@ -35,7 +34,6 @@
 !/services/document-parser/
 /services/portal-collector/*
 !/services/portal-collector/src/
-!/services/portal-collector/tests/
 !/services/portal-collector/package*.json
 !/services/portal-collector/README.md
 /services/document-parser/*
