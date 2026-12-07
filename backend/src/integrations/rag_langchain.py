@@ -65,7 +65,7 @@ class GatewayChatModel(BaseChatModel):
 
 class SearchArguments(BaseModel):
     model_config=ConfigDict(extra='forbid',strict=True)
-    query: str=Field(min_length=1,max_length=500)
+    query: str=Field(min_length=1,max_length=1000)
 
 class WebSearchArguments(BaseModel):
     model_config=ConfigDict(extra='forbid',strict=True)

@@ -63,6 +63,7 @@ class DocumentDetail(DocumentSummary):
     body: str
     file_path: str | None
     pages: list[PDFPage] | None = None
+    cleaning: dict | None = None
 
 
 
@@ -77,6 +78,7 @@ class SearchInput(BaseModel):
 
 class SearchHit(BaseModel):
     attachment: dict | None = None
+    document_metadata: dict = Field(default_factory=dict)
     space_id: str | None = None
     policy_revision: int | None = None
     chunk_id: int
@@ -127,7 +129,7 @@ class AgentAskInput(AskInput):
     thread_id: str | None = Field(default=None,pattern=r'^[a-f0-9]{32}$')
     request_id: str | None = Field(default=None,pattern=r'^[a-f0-9]{32}$')
     explicit_retry: bool = Field(default=False,strict=True)
-    web: bool = Field(default=False,strict=True)
+    web: bool | None = Field(default=None,strict=True)
 
 
 class AgentDocumentConsent(BaseModel):
@@ -346,10 +348,12 @@ def create_app(db_path: Path = DEFAULT_DB_PATH, *, model_client=None, import_ser
             if cfg:
                 try:
                     require_authorization(db_path)
-                    from security.cloud_scope import document_allowed
-                    current=all(document_allowed(db_path,get_document(db_path,int(ident)) or {}) for ident in cfg['documents'])
-                    granted=current and bool(cfg['documents'])
-                    actual['cloud_processing_authorization']={'granted':granted,'reason':None if granted else ('no_documents_authorized' if not cfg['documents'] else 'cloud_material_denied'),'purposes':cfg.get('purposes',{}),'documents':len(cfg['documents'])}
+                    from security.cloud_scope import allowed_document_ids, material_scope
+                    # Health reports eligibility, not original-file integrity.
+                    # Retrieval and every model send retain full validation.
+                    current=allowed_document_ids(db_path,cfg=cfg,verify_originals=False)
+                    granted=bool(current)
+                    actual['cloud_processing_authorization']={'granted':granted,'reason':None if granted else 'no_documents_authorized','purposes':cfg.get('purposes',{}),'documents':len(cfg['documents']),'material_scope':material_scope(cfg),'scope_documents':len(current)}
                 except ModelError as error:
                     actual['cloud_processing_authorization']={'granted':False,'reason':error.code}
         return {'version': APP_VERSION, 'mode': 'application', **(runtime_info or {}), **actual,
@@ -365,6 +369,23 @@ def create_app(db_path: Path = DEFAULT_DB_PATH, *, model_client=None, import_ser
     @application.get('/api/document-status', tags=['documents'])
     def source_status() -> dict:
         return status_catalog(db_path)
+
+    @application.get('/api/index-status', tags=['documents'])
+    def index_status() -> dict:
+        from retrieval.index_maintenance import status
+        return status(db_path)
+
+    @application.post('/api/index-status/retry', tags=['documents'])
+    def retry_index() -> dict:
+        from retrieval.index_maintenance import retry, status
+        from retrieval.evidence_retrieval import configuration
+        if not configuration(db_path):
+            raise HTTPException(status_code=409, detail='本地语义索引未配置。')
+        try:
+            retry(db_path)
+        except (ValueError, OSError):
+            raise HTTPException(status_code=503, detail='索引更新失败，请核对本地服务后重试。') from None
+        return status(db_path)
 
 
 
@@ -535,7 +556,9 @@ def create_app(db_path: Path = DEFAULT_DB_PATH, *, model_client=None, import_ser
             raise HTTPException(status_code=404, detail="Document not found")
         try:pages=document_pages(row)
         except ValueError:raise HTTPException(409,detail='PDF页码或正文已失效。') from None
-        return DocumentDetail.model_validate(row | source_metadata(row) | domain_metadata() | {'file_path':None,'pages':pages})
+        from ingestion.notice_cleaning import for_document
+        cleaning=for_document(row).as_dict() if row['source_kind']=='web' else None
+        return DocumentDetail.model_validate(row | source_metadata(row) | domain_metadata() | {'file_path':None,'pages':pages,'cleaning':cleaning})
 
 
 

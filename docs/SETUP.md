@@ -1,51 +1,44 @@
-# 当前工程安装与运行
+# 安装与运行
 
-代码根 `D:/SoftwareProjects/BJUT-agent`；F盘只保存管理文档。当前唯一产品使用根frontend与可安装backend/src；不从旧Personal/P/M源码启动。
+## 环境
 
-## 当前机器日常入口（2026-11-04）
+后端 Python 3.11+；前端 Node.js 20.19+ 或 22.12+（具体范围见 package.json）；数据库 PostgreSQL + pgvector。完整产品启停使用 Windows PowerShell，旧 DOC 转换还需要明确配置的 WSL Office 环境。
 
-代码根目录执行 `.\scripts\project.ps1 -Action start/status/stop`（将斜杠分隔的动作替换为一个动作）。默认读取 `var/config/personal.local.json`，实际页面 http://127.0.0.1:8094 。也可通过 `-Config <明确的.local.json>`选择配置。配置不在源码包内，缺失时拒绝；不会初始化空目标来替代原资料。
+唯一源码在 `backend/src`、`frontend`、`services/portal-collector` 和 `services/document-parser`。依赖安装与回归见根 README。前端构建使用 `npm --prefix frontend run build`；后端版本检查使用 `python scripts/release/package_backend.py`，追加 `--output var/releases/<新目录>` 可构建 wheel。
 
-本机后端安装 `var/envs/backend-0.1.0-20261104`，状态 `var/state/personal`，前端冻结产物 `var/releases/0.1.0-20261104/frontend-dist`，独立解析安装 `var/tools/document-parser`，PG工具 `var/tools/postgresql`／新集群 `var/infra/postgresql/runtime/cluster`（55433），原模型权重校验复制至 `var/models/ollama`（Windows Ollama 11435，NO_CLOUD=1）。基础Python、Node、Edge和Ollama可执行文件为当前机器现有外部安装。运行配置、当前描述、凭据和身份均显式绑定新路径；不要从历史工具的默认值选择目标。
-
-start通过 `scripts/ops/local_services.py`核对集群系统标识、路径和进程归属，并验证既有模型摘要，再启动应用；已有不明监听直接拒绝。stop只正常停止已核验应用／采集器，不停止PG或模型。应用日志在 `var/state/personal/runtime/server.log`。基础设施退出／升级需要另行核验，不按端口杀进程。
-
-DOC显式配置 `BJUT_DOC_WSL_DISTRIBUTION=BJUT-DOC-Stage1-20261104`，仅该独立guest用于unshare断网Office；关闭systemd/interop自启，默认发行版保持。当前补验结束后已停止该guest，下次DOC请求会只启动指定guest。`parser-check`仅核对解释器依赖，不能替代实际转换证据。具体合成原件摘要、段落／单元格与超时记录见正式迁移交付。
-
-维护备份必须先退出全部相关写入者再运行backup，并补全private/profile/许可/水位/回执/运行配置；asset_backup本身不含全部状态。恢复仅全新名称和目录。回退优先保持当前目标和账本，使用已演练兼容发布；首次启动后不得直接选旧库／旧B0覆盖新状态。完整路径、B0/B1和命令见 [正式迁移交付](maintenance/第一阶段正式迁移收口交付.md)。本轮没有建设新电脑或完整离线安装包。
-
-## 明确配置
-
-以 `configs/deployment.example.json` 为模板自行建立被忽略的 `.local.json`。必须明确已安装解释器BJUT_PYTHON、其实际源码/安装目录BJUT_SOURCE_ROOT、VERSION、frontend/dist、collector根、parser源码根、外部parser安装根及已初始化的个人目标/状态。缺配置或版本/身份不一致拒绝；启动不初始化空库、不切换目标。不要将示例中的路径/端口直接当生产目标。
-
-开发/隔离示例（先设置自己的BJUT_PYTHON）：
+## 当前机器的 8094
 
 ```powershell
-./scripts/project.ps1 -Action check-version
-./scripts/project.ps1 -Action build
-./scripts/project.ps1 -Action dev -Config ./configs/isolated.local.json
-./scripts/project.ps1 -Action start -Config ./configs/isolated.local.json
-./scripts/project.ps1 -Action status -Config ./configs/isolated.local.json
-./scripts/project.ps1 -Action stop -Config ./configs/isolated.local.json
-./scripts/project.ps1 -Action setup -CheckOnly -Config ./configs/isolated.local.json
-./scripts/project.ps1 -Action parser-check -Config ./configs/isolated.local.json
-./scripts/project.ps1 -Action audit
+.\scripts\project.ps1 -Action start
+.\scripts\project.ps1 -Action status
+.\scripts\project.ps1 -Action stop
+.\scripts\project.ps1 -Action parser-check
 ```
 
-Vite开发代理必须显式BJUT_DEV_API_URL，限定回环HTTP；正式静态构建由API同源提供。采集器安装使用 `npm --prefix services/portal-collector ci --ignore-scripts`，现有锁不升级。测试/验收程序及独立测试环境只保留本机，不随第三阶段源码检查点发布。
+默认读取未提交的 `var/config/personal.local.json`，浏览器访问 http://127.0.0.1:8094 。本机配置直接指向 `backend/src`、`frontend/dist` 和两个服务源码。环境、数据库、原件、登录态和账本在 `var` 中保留。
 
-## 新环境与打包
+start 校验数据库与进程身份后启动后端；stop 只停止自有应用/采集器，数据库保持运行。配置缺失、版本或目标身份不符、未知监听均拒绝。日志在 `var/state/personal/runtime/server.log`。
 
-后端新安装通过明确参数：`./scripts/project.ps1 -Action setup -Python <基础解释器> -Environment <全新绝对目录>`。已有环境拒绝覆盖；依赖按现有锁安装，版本检查先于安装。该操作不是生产升级授权；本轮未重装原环境。
+## 新机器配置
 
-离线wheel：`./scripts/project.ps1 -Action package -Arguments @('--output','<全新输出目录>')`。根VERSION是发布目标，pyproject版本仍为静态值，必须人工同批更新；check-version/build/setup/package检查两者一致，package核对wheel METADATA，运行时再核对已安装包与前端build-info。不会仅改VERSION便自动重写所有元数据。
+复制 `configs/deployment.example.json` 为本机 `var/config/personal.local.json`，逐项替换路径。运行描述文件的 `port` 设为 8094，`home` 绑定状态目录，`target` 指向已初始化的 `.pg.json`，并明确绑定资料空间及批次身份。
 
-解析主实现位于services/document-parser/src/worker.py，BJUT_PARSER_SOURCE_ROOT是源码根；当前BJUT_PARSER_ROOT绑定var/tools/document-parser中新建的解释器和Office。旧AssetRuntime安装原地保留，未作为当前运行依赖；实际DOC补验范围和限制见正式迁移交付。
+完整产品还需预先准备 PostgreSQL/pgvector、数据库凭据与目标描述、core/cloud 迁移、个人资料空间、运行/云授权/联网策略和独立解析器环境。数据库工具为 `scripts/ops/p1_database.py`、`p2_database.py`、`p3_database.py`；升级由 `upgrade_*.py` 提供；云迁移与授权由 `cloud_admin.py` 提供。操作前查看帮助并明确目标。当前没有将全套初始化封装成一键新机部署。
 
-## 运维与发布边界
+新克隆可复现离线回归和前端构建；完整个人环境不能只复制示例 JSON 后启动。仓库不含原作者的数据库、云授权凭据或门户登录态。
 
-backup/restore必须明确BJUT_INFRA_ROOT/BJUT_PG_BIN/BJUT_PG_PORT和运行目标；只恢复到全新未占用目标，失败现场保留。通过统一入口的Arguments传入显式--target/--out或--bundle/--name/--home；不得借兼容默认值操作共享集群。
+解析器单独安装：设置 `BJUT_PYTHON`、`BJUT_PARSER_SOURCE_ROOT` 和全新的 `BJUT_PARSER_ROOT`，执行 `scripts/setup/parser.ps1`。已有安装只执行 `-CheckOnly`。
 
-第三阶段检查点不发布隔离验收启动器。已有测试环境和证据保留本机；正式安装、运行与备份入口不依赖它们。
+## 云模型与索引
 
-旧Personal的P33.ps1、app/launcher.py与app/server.py日常代理已改为明确拒绝，原件留存；56份历史脚本未修改／运行。其他P/M历史工具和默认值不属于当前日常链，不用于本机维护。11-03“私有状态不迁／不操作生产”属于已替代的源码阶段边界；11-04按用户明确授权执行了本机维护迁移，完整限制和实际证据以正式迁移交付为准。
+从 `backend/.env.example` 建立本机 `backend/.env`，通过 `BJUT_ENV_FILE` 显式绑定。生成、Embedding、OCR 和联网凭据只在后端使用，不写入前端变量。
+
+日常 Dense 使用北京地域 `text-embedding-v4` / 1024 维，OCR 使用 `qwen-vl-ocr-2025-11-20`。生成模型和端点必须匹配本机云策略。资料云授权与门户访问分别控制；索引重建和 OCR 会发送实际资料并计费。
+
+当前参数为 BM25 10、Dense 10、融合 16、RRF 常数 60，两路等权。通过 `/api/runtime` 和 `/api/index-status` 核对实际参数、模型及索引，不能把冻结评测当作当前全库成绩。手工索引入口为 `project.ps1 -Action prepare-retrieval -Config var/config/personal.local.json`，执行前确认资料范围与费用，不通过清除账本绕过未知发送。
+
+## 备份与恢复
+
+先正常退出相关写入者，再使用 `project.ps1 -Action backup/restore` 和明确目标；恢复仅允许新名称及新目录。数据库备份还需配合原件、配置、授权及私有状态备份。Git 不能恢复运行数据。
+
+整理前快照、历史脚本、实验与原型在本机 `var/archive/interview-20261207`，不进入 Git；旧发布快照仅用于回退。

@@ -9,6 +9,7 @@ import json
 import os
 import re
 import subprocess
+import tempfile
 import time
 from urllib.parse import urlsplit,unquote
 from uuid import uuid4
@@ -16,12 +17,28 @@ from uuid import uuid4
 from persistence.postgres_store import engine_for
 from persistence import asset_store as store
 from parsing.asset_parser import VERSION, EXTENSIONS, MAX_BYTES
-from documents.asset_policy import MAX_ORIGINAL_BYTES, PARSE_LIMIT_REASONS, original_only_manifest
+from documents.asset_policy import (
+    MAX_ORIGINAL_BYTES,
+    MAX_MEDIA_IMAGE_BYTES,
+    MAX_MEDIA_PER_NOTICE,
+    MAX_MEDIA_BYTES_PER_NOTICE,
+    MEDIA_EXTENSIONS,
+    IMAGE_FORMAT_EXTENSIONS,
+    IMAGE_MIME_EXTENSIONS,
+    PARSE_LIMIT_REASONS,
+    original_only_manifest,
+)
+from documents import media_binding
 from core.paths import parser_root
+from integrations.portal_client import PortalError
 from parsing import asset_parser
 
 
 ERRORS={
+ 'asset_ocr_unavailable':'云端文字识别暂不可用，原件已保留；没有切换到本地模型。',
+ 'asset_ocr_uncertain':'上次云端识别结果尚未确认，本次未重复发送；原件已保留。',
+ 'asset_ocr_config_invalid':'云端OCR配置不一致，请检查本机配置。',
+ 'asset_ocr_time_limit':'本次云端识别时间已到，已完成结果已缓存，可稍后重试；原件已保留。',
  'asset_source_http_rejected':'来源服务器拒绝读取，原件尚未保存。',
  'asset_parent_changed':'通知正文或版本已更新，请重新发现附件后处理。',
  'asset_version_changed':'附件版本已变化，请刷新后操作。',
@@ -46,18 +63,43 @@ ERRORS={
  'asset_pdf_encrypted':'PDF已加密，原件已保留，请提供可读取的版本。',
  'asset_macro_document_rejected':'文件含宏，未执行或作为问答依据；原件保留。',
  'unverified_destination_blocked':'此附件来源尚未获准，请核验并明确允许后再获取。',
+ 'asset_deleted':'该配图已删除，无法继续操作。',
+ 'media_sha256_invalid':'图片哈希格式无效。',
+ 'asset_download_not_image':'目标地址返回的不是受支持的图片内容。',
+ 'media_review_status_invalid':'配图审核状态无效。',
+ 'asset_preview_unavailable':'配图缩略图暂不可用。',
 }
 DEFAULT_ERROR='未能可靠读取附件，原件保留。请核对文件、格式和大小后重试。'
 
 
-def filename(value):
+def filename(value,*,allowed_extensions=None):
     name=str(value or '')
     if name!=name.strip():raise ValueError('asset_filename_invalid')
     if not name or len(name)>180 or re.search(r'[\\/:*?"<>|\x00-\x1f\x7f]',name) or name.startswith('.') or name.endswith(('.', ' ')):
         raise ValueError('asset_filename_invalid')
     if re.fullmatch(r'(?:con|prn|aux|nul|com[1-9]|lpt[1-9])',name.split('.')[0],re.I):raise ValueError('asset_filename_invalid')
-    if Path(name).suffix.lower() not in EXTENSIONS:raise ValueError('asset_format_unsupported')
+    allowed=EXTENSIONS if allowed_extensions is None else allowed_extensions
+    if Path(name).suffix.lower() not in allowed:raise ValueError('asset_format_unsupported')
     return name
+
+
+def _infer_image_name(raw_name,index,*,content_type=None,pillow_format=None):
+    ext=IMAGE_FORMAT_EXTENSIONS.get(pillow_format or '')
+    if not ext and content_type:
+        mime=str(content_type).split(';')[0].strip().lower()
+        ext=IMAGE_MIME_EXTENSIONS.get(mime)
+    cleaned=re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f]','_',str(raw_name or '')).strip('. ')
+    existing_suffix=Path(cleaned).suffix.lower()
+    if existing_suffix in MEDIA_EXTENSIONS:
+        stem=Path(cleaned).stem
+        if not ext:
+            ext=existing_suffix
+    else:
+        stem=Path(cleaned).stem if re.fullmatch(r'\.[a-z0-9]{1,8}',existing_suffix) else cleaned
+    stem=re.sub(r'\s+',' ',stem).strip('. ')[:140] or f'正文图片-{index+1}'
+    if re.fullmatch(r'(?:con|prn|aux|nul|com[1-9]|lpt[1-9])',stem,re.I):
+        stem=f'正文图片-{index+1}'
+    return filename(stem+(ext or '.png'),allowed_extensions=MEDIA_EXTENSIONS)
 
 
 def notice_content_matches(parent, stored, captured):
@@ -90,7 +132,9 @@ class AssetService:
     def listing(self,parent_id):
         self.require_ready();p=store.parent(self.target,parent_id);rows=store.list_parent(self.target,parent_id);result=[]
         for row in rows:
-            info={key:row.get(key) for key in ['id','parent_document_id','original_name','kind','status','error_code','current_version','original_size','child_document_id']}
+            if row.get('status')=='deleted' or row.get('review_status')=='deleted':
+                continue
+            info={key:row.get(key) for key in ['id','parent_document_id','original_name','kind','status','error_code','current_version','original_size','child_document_id','asset_role','display_order','review_status','suspected_text_image','ocr_status']}
             info['message']=ERRORS.get(info['error_code'],DEFAULT_ERROR) if info['error_code'] else None
             info['source_host']=urlsplit(row.get('source_url') or '').hostname
             info['source_mode']='portal' if row.get('source_url') else 'local'
@@ -99,9 +143,14 @@ class AssetService:
             info['destination']=json.loads(row.get('destination_json') or '{}')
             info['warnings']=[];info['blocks']=[]
             info['index']=json.loads(row.get('index_json') or '{}')
-            info['content_scope']='parsed' if row.get('child_document_id') and info['status'] in {'ready','partial'} else 'unread'
+            if row.get('asset_role')=='article_media' and info['status']=='media_ready':
+                info['content_scope']='media'
+            else:
+                info['content_scope']='parsed' if row.get('child_document_id') and info['status'] in {'ready','partial'} else 'unread'
             if row.get('current_version') and info['status']!='stale':
                 info['download_url']=f'/api/p33/assets/{row["id"]}/original?version_id={row["current_version"]}'
+                if row.get('thumb_path'):
+                    info['media_url']=f'/api/p33/assets/{row["id"]}/media?version_id={row["current_version"]}'
             with engine_for(str(self.target)).connect() as c:
                 latest=c.exec_driver_sql('SELECT id,status FROM p33_asset_jobs WHERE asset_id=%s ORDER BY created_at DESC LIMIT 1',(row['id'],)).mappings().first()
             if latest:
@@ -114,7 +163,7 @@ class AssetService:
                 info['blocks']=[{'id':block['id'],'kind':block['kind'],'locator':block['locator'],'trusted':block.get('trusted',True)} for block in parsed['blocks']]
             result.append(info)
         return {'parent_document_id':parent_id,'parent_fingerprint':p['content_fingerprint'],'assets':result,'supported_extensions':sorted(EXTENSIONS),
-                'limits':{'original_bytes':MAX_ORIGINAL_BYTES,'parse_bytes':MAX_BYTES,'pdf_parse_pages':50}}
+                'limits':{'original_bytes':MAX_ORIGINAL_BYTES,'parse_bytes':MAX_BYTES,'pdf_parse_pages':50,'media_image_bytes':MAX_MEDIA_IMAGE_BYTES,'media_per_notice':MAX_MEDIA_PER_NOTICE}}
 
     def import_bytes(self,parent_id,name,raw,*,asset_id=None,request_key=None,expected_parent=None):
         self.require_ready();name=filename(name)
@@ -130,6 +179,45 @@ class AssetService:
             self.futures[job_id]=self.pool.submit(self._parse,asset['id'],version['id'],job_id)
         return {'asset_id':asset['id'],'version_id':version['id'],'job_id':job_id,
                 'reused':job_id is None,'status':'queued' if job_id else version['status']}
+
+    def _worker_env(self,*,require_parser_root=True):
+        env={key:os.environ[key] for key in ['PATH','SystemRoot','WINDIR','TEMP','TMP','USERPROFILE','LOCALAPPDATA'] if key in os.environ}
+        env.update(OMP_NUM_THREADS='2',OPENBLAS_NUM_THREADS='2',MKL_NUM_THREADS='2')
+        if require_parser_root or os.environ.get('BJUT_PARSER_ROOT'):
+            env['BJUT_PARSER_ROOT']=str(parser_root())
+        if 'BJUT_DOC_WSL_DISTRIBUTION' in os.environ:
+            env['BJUT_DOC_WSL_DISTRIBUTION']=os.environ['BJUT_DOC_WSL_DISTRIBUTION']
+        return env
+
+    def _process_media_thumbnail(self,raw,name):
+        if not self.runtime_python.is_file():raise ValueError('asset_runtime_missing')
+        suffix=Path(str(name or '')).suffix.lower()
+        ext=suffix if suffix in MEDIA_EXTENSIONS else '.bin'
+        with tempfile.TemporaryDirectory(prefix='p33-media-') as tmp:
+            tmp_dir=Path(tmp)
+            src=tmp_dir/('source'+ext)
+            out=tmp_dir/'out'
+            src.write_bytes(raw)
+            out.mkdir()
+            payload={'operation':'media_thumbnail','path':str(src),'output':str(out)}
+            process=subprocess.run([str(self.runtime_python),str(asset_parser.worker_path())],
+                input=json.dumps(payload).encode(),stdout=subprocess.PIPE,stderr=subprocess.PIPE,
+                timeout=30,env=self._worker_env(require_parser_root=False),
+                creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+            if process.returncode or len(process.stdout)>1024*1024:
+                raise ValueError('asset_parse_failed')
+            try:parsed=json.loads(process.stdout)
+            except (ValueError,UnicodeDecodeError):raise ValueError('asset_parse_failed') from None
+            if parsed.get('error'):raise ValueError(parsed['error'])
+            if parsed.get('filtered'):return parsed,None
+            thumb_name=parsed.get('thumb_name') or ''
+            thumb_path=(out/thumb_name).resolve()
+            if not thumb_name or not thumb_path.is_relative_to(out.resolve()) or not thumb_path.is_file():
+                raise ValueError('asset_preview_unavailable')
+            thumb_raw=thumb_path.read_bytes()
+            if sha256(thumb_raw).hexdigest()!=parsed.get('thumb_sha256'):
+                raise ValueError('asset_preview_changed')
+            return parsed,thumb_raw
 
     def _parse(self,asset_id,version_id,job_id):
         try:
@@ -150,11 +238,13 @@ class AssetService:
             output=store.path_for(self.target,asset_id,version_id,'parsed')
             output.mkdir(exist_ok=True)
             payload={'path':str(source),'name':version['original_name'],'output':str(output)}
-            env={key:os.environ[key] for key in ['PATH','SystemRoot','WINDIR','TEMP','TMP','USERPROFILE','LOCALAPPDATA'] if key in os.environ}
-            env.update(OMP_NUM_THREADS='2',OPENBLAS_NUM_THREADS='2',MKL_NUM_THREADS='2')
-            env['BJUT_PARSER_ROOT']=str(parser_root())
-            if 'BJUT_DOC_WSL_DISTRIBUTION' in os.environ:
-                env['BJUT_DOC_WSL_DISTRIBUTION']=os.environ['BJUT_DOC_WSL_DISTRIBUTION']
+            runtime = json.loads(Path(os.environ['BJUT_RUNTIME_FILE']).read_text('utf-8')) if os.environ.get('BJUT_RUNTIME_FILE') else {}
+            cloud_ocr = runtime.get('ocr', {}).get('provider') == 'bailian'
+            if cloud_ocr:
+                payload.update(ocr_provider='bailian', local_inference_allowed=False)
+            elif runtime.get('local_inference_allowed') is False:
+                payload.update(ocr_provider='disabled', local_inference_allowed=False)
+            env=self._worker_env(require_parser_root=True)
             process=subprocess.run([str(self.runtime_python),str(asset_parser.worker_path())],
                 input=json.dumps(payload).encode(),stdout=subprocess.PIPE,stderr=subprocess.PIPE,
                 # Multi-page scans need OCR on each physical page. Keep the
@@ -168,6 +258,17 @@ class AssetService:
                 store.publish(self.target,asset_id,version_id,job_id,original_only_manifest(raw,PARSE_LIMIT_REASONS[parsed['error']]))
                 return
             if parsed.get('error'):raise ValueError(parsed['error'])
+            if cloud_ocr and any(block.get('ocr_pending') for block in parsed['blocks']):
+                from documents.cloud_ocr import complete_manifest
+                def current_source():
+                    current_asset, current_version, current_parent = store.current(self.target, asset_id)
+                    if current_version['id'] != version_id:
+                        raise ValueError('asset_version_changed')
+                    from security.cloud_scope import document_allowed
+                    if not document_allowed(self.target, current_parent):
+                        raise ValueError('asset_ocr_scope_denied')
+                    store.read_raw(self.target, current_asset, current_version)
+                parsed = complete_manifest(parsed, output, self.target, source_check=current_source)
             child=store.publish(self.target,asset_id,version_id,job_id,parsed)
             if child:
                 store.state(self.target,asset_id,version_id,job_id,'indexing')
@@ -182,9 +283,14 @@ class AssetService:
         try:
             asset,current,p=store.current(self.target,asset_id)
             if current['id']!=version_id:raise ValueError('asset_version_changed')
-            self.index_builder(self.target)
+            built = self.index_builder(self.target)
             status={'keyword':'ready','vector':'not_requested'}
-            if self.vector_builder:
+            from retrieval.evidence_retrieval import configuration
+            if configuration(self.target):
+                embedding = built.get('embedding', {})
+                status['vector'] = 'ready' if embedding.get('status') == 'ready' else 'degraded'
+                status['reason'] = embedding.get('reason')
+            elif self.vector_builder:
                 from agent.rag_steps import current_step
                 with engine_for(str(self.target)).connect() as c:
                     attempt=c.exec_driver_sql('SELECT count(*) FROM p33_asset_jobs WHERE version_id=%s',(version_id,)).scalar_one()
@@ -241,16 +347,60 @@ class AssetService:
         return {'job_id':row['id'],'asset_id':row['asset_id'],'version_id':row['version_id'],'status':status,
                 'error_code':row['error_code'],'message':ERRORS.get(row['error_code'],DEFAULT_ERROR) if row['error_code'] else None}
 
-    def register_notice(self,notice,parent_id):
+    def _ingest_article_media_bytes(self,parent,item,raw,*,index,media_count,content_type=None,source_url=None,slot_key=None):
+        if not 0<len(raw)<=MAX_MEDIA_IMAGE_BYTES:
+            raise ValueError('asset_size_limit')
+        if store.is_blacklisted(self.target,sha256(raw).hexdigest()):
+            return {'status':'skipped','reason':'blacklisted'}
+        parsed,thumb_raw=self._process_media_thumbnail(raw,item.get('name') or f'正文图片-{index+1}')
+        if parsed.get('filtered'):
+            return {'status':'skipped','reason':parsed.get('reason') or 'filtered'}
+        verified_name=_infer_image_name(item.get('name'),index,content_type=content_type,pillow_format=parsed.get('format'))
+        anchor=media_binding.resolve_dom_anchor(parent.get('body') or '',item.get('anchor'))
+        suspected=media_binding.classify_suspected_text_image(
+            parent.get('body') or '',width=parsed['width'],height=parsed['height'],media_count=media_count
+        )
+        display_order=int(item.get('display_order',index))
+        asset=store.register(
+            self.target,parent['id'],verified_name,'image',
+            source_url=source_url,slot=slot_key,asset_role='article_media',
+            display_order=display_order,anchor=anchor,review_status='pending',
+            suspected_text_image=suspected,
+        )
+        if asset.get('status')=='deleted' or asset.get('review_status')=='deleted':
+            return {'status':'skipped','reason':'deleted'}
+        version,reused=store.save_media_version(
+            self.target,asset['id'],verified_name,raw,thumb_raw,
+            thumb_mime=parsed['thumb_mime'],width=parsed['width'],height=parsed['height'],
+            expected_parent=parent['content_fingerprint'],suspected_text_image=suspected,
+            anchor=anchor,display_order=display_order,
+        )
+        return {'status':'media_ready','asset_id':asset['id'],'version_id':version['id'],'reused':reused}
+
+    @staticmethod
+    def _media_display_name(raw_name,index):
+        cleaned=re.sub(r'[\\/:*?"<>|\x00-\x1f\x7f]','_',str(raw_name or '')).strip('. ')[:140]
+        return cleaned or f'正文图片-{index+1}'
+
+    def register_notice(self,notice,parent_id,*,auto_fetch_media=False,media_budget=None):
         self.require_ready();p=store.parent(self.target,parent_id)
-        for index,item in enumerate((notice.get('content_assets') or [])[:100]):
+        items=(notice.get('content_assets') or [])[:100]
+        media_count=sum(1 for item in items if item.get('kind') in {'image','inline_image'})
+        blacklist=store.blacklist_hashes(self.target) if auto_fetch_media else []
+        fetched_count=0
+        fetched_bytes=0
+        for index,item in enumerate(items):
             name=item.get('name') or f'附件{index+1}'
             if item.get('kind')=='inline_image':
-                raw=base64.b64decode(item.get('bytes',''),validate=True)
-                if not 0<len(raw)<=MAX_BYTES:raise ValueError('asset_size_limit')
-                safe_name=filename(name)
-                asset=store.register(self.target,parent_id,safe_name,'image',slot=f'inline-image:{index}')
-                self.import_bytes(parent_id,safe_name,raw,asset_id=asset['id'],expected_parent=p['content_fingerprint'])
+                try:
+                    raw=base64.b64decode(item.get('bytes',''),validate=True)
+                    if not 0<len(raw)<=MAX_MEDIA_IMAGE_BYTES:
+                        continue
+                    self._ingest_article_media_bytes(
+                        p,item,raw,index=index,media_count=media_count,slot_key=f'inline-image:{index}'
+                    )
+                except ValueError:
+                    continue
                 continue
             if item.get('kind')=='html_table':
                 html=item.get('html','')
@@ -262,6 +412,56 @@ class AssetService:
             if not isinstance(url,str) or len(url)>4096:continue
             parsed=urlsplit(url)
             if parsed.scheme!='https' or parsed.username or parsed.password:continue
+            if item.get('kind')=='image':
+                slot='url:'+sha256(url.encode()).hexdigest()
+                existing=store.get_by_slot(self.target,parent_id,slot)
+                if existing and (existing.get('status')=='deleted' or existing.get('review_status')=='deleted'):
+                    continue
+                if existing and existing.get('parent_fingerprint')==p['content_fingerprint'] and existing.get('status') in {'media_ready','ready','partial'}:
+                    continue
+                anchor=media_binding.resolve_dom_anchor(p.get('body') or '',item.get('anchor'))
+                display_order=int(item.get('display_order',index))
+                display_name=self._media_display_name(name,index)
+                within_notice=fetched_count<MAX_MEDIA_PER_NOTICE and fetched_bytes<MAX_MEDIA_BYTES_PER_NOTICE
+                within_run=media_budget is None or int(media_budget.get('remaining_bytes',0))>0
+                if auto_fetch_media and self.client and within_notice and within_run:
+                    try:
+                        dl=self.client.call('download-asset',{
+                            'url':url,'maximum':MAX_MEDIA_IMAGE_BYTES,'requireImage':True,'blacklistSha256':blacklist,
+                        },timeout=35)
+                        if dl.get('skipped'):
+                            continue
+                        raw=base64.b64decode(dl.get('bytes',''),validate=True)
+                        fetched_count+=1
+                        fetched_bytes+=len(raw)
+                        if media_budget is not None:
+                            media_budget['remaining_bytes']=max(0,int(media_budget.get('remaining_bytes',0))-len(raw))
+                        try:
+                            self._ingest_article_media_bytes(
+                                p,item,raw,index=index,media_count=media_count,
+                                content_type=dl.get('content_type'),source_url=url,slot_key=slot,
+                            )
+                        except ValueError:
+                            continue
+                    except PortalError as error:
+                        if error.code in {'asset_download_is_html','asset_download_not_image'}:
+                            continue
+                        reg=store.register(
+                            self.target,parent_id,display_name,'image',source_url=url,slot=slot,
+                            asset_role='article_media',display_order=display_order,anchor=anchor,review_status='pending',
+                        )
+                        next_status='permission_required' if error.code in {'unverified_destination_blocked','destination_unverified'} else 'discovered'
+                        with engine_for(str(self.target)).begin() as c:
+                            c.exec_driver_sql(
+                                'UPDATE p33_assets SET status=%s,error_code=%s,updated_at=CURRENT_TIMESTAMP WHERE id=%s AND current_version IS NULL',
+                                (next_status,error.code,reg['id']),
+                            )
+                    continue
+                store.register(
+                    self.target,parent_id,display_name,'image',source_url=url,slot=slot,
+                    asset_role='article_media',display_order=display_order,anchor=anchor,review_status='pending',
+                )
+                continue
             suffix=Path(unquote(parsed.path)).suffix.lower()
             if suffix not in EXTENSIONS:
                 suffix=Path(str(name)).suffix.lower()
@@ -365,6 +565,212 @@ class AssetService:
         raw=path.read_bytes()
         if sha256(raw).hexdigest()!=parsed.get('artifact_sha256',{}).get(name):raise ValueError('asset_preview_changed')
         return raw
+
+    def media_preview(self,asset_id,expected_version=None):
+        self.require_ready()
+        asset,version,_=store.current(self.target,asset_id)
+        if asset.get('status')=='deleted' or asset.get('review_status')=='deleted':
+            raise ValueError('asset_deleted')
+        if expected_version is not None and expected_version!=version['id']:
+            raise ValueError('asset_version_changed')
+        raw,mime=store.read_thumb(self.target,asset,version)
+        return raw,mime,version['thumb_sha256']
+
+    def _format_media_row(self,row,p,segments):
+        stale=(
+            row['parent_fingerprint']!=p['content_fingerprint']
+            or (bool(row.get('current_version')) and (
+                row.get('version_parent_fingerprint')!=p['content_fingerprint']
+                or row.get('parent_status_revision')!=p['status_revision']
+            ))
+        )
+        status='stale' if stale else row['status']
+        error_code='asset_parent_changed' if stale else row.get('error_code')
+        anchor=json.loads(row.get('anchor_json') or '{}')
+        ocr_status=row.get('ocr_status') or 'none'
+        warnings=[];ocr_preview_text=''
+        if row.get('manifest_json'):
+            try:
+                parsed=store.manifest(row)
+                warnings=parsed.get('warnings') or []
+                ocr_preview_text=(parsed.get('body') or '')[:400]
+            except ValueError:
+                pass
+        with engine_for(str(self.target)).connect() as c:
+            latest=c.exec_driver_sql(
+                'SELECT id,status FROM p33_asset_jobs WHERE asset_id=%s ORDER BY created_at DESC LIMIT 1',
+                (row['id'],),
+            ).mappings().first()
+        job_id=latest['id'] if latest else None
+        if ocr_status in {'queued','running','indexing'} and job_id not in self.futures:
+            ocr_status='interrupted'
+        return {
+            'id':row['id'],
+            'parent_document_id':row['parent_document_id'],
+            'original_name':row['original_name'],
+            'source_url':row.get('source_url'),
+            'source_host':urlsplit(row.get('source_url') or '').hostname,
+            'source_mode':'portal' if row.get('source_url') else 'local',
+            'kind':row['kind'],
+            'status':status,
+            'error_code':error_code,
+            'message':ERRORS.get(error_code,DEFAULT_ERROR) if error_code else None,
+            'current_version':row.get('current_version'),
+            'original_size':row.get('original_size'),
+            'child_document_id':row.get('child_document_id'),
+            'display_order':int(row.get('display_order') or 0),
+            'review_status':row.get('review_status') or 'pending',
+            'suspected_text_image':bool(row.get('suspected_text_image')),
+            'ocr_status':ocr_status,
+            'manual_description':row.get('manual_description') or '',
+            'anchor':anchor,
+            'bound_segment_indices':media_binding.anchors_to_segment_indices(segments,anchor),
+            'image_width':row.get('image_width'),
+            'image_height':row.get('image_height'),
+            'thumb_mime':row.get('thumb_mime'),
+            'media_url':(
+                f'/api/p33/assets/{row["id"]}/media?version_id={row["current_version"]}'
+                if row.get('current_version') and row.get('thumb_path') and not stale else None
+            ),
+            'download_url':(
+                f'/api/p33/assets/{row["id"]}/original?version_id={row["current_version"]}'
+                if row.get('current_version') and not stale else None
+            ),
+            'destination':json.loads(row.get('destination_json') or '{}'),
+            'ocr_preview_text':ocr_preview_text,
+            'warnings':warnings,
+            'job_id':job_id,
+        }
+
+    @staticmethod
+    def _media_summary(items):
+        return {
+            'total':len(items),
+            'pending_count':sum(1 for item in items if item['review_status']=='pending'),
+            'approved_count':sum(1 for item in items if item['review_status']=='approved'),
+            'suspected_text_count':sum(1 for item in items if item['suspected_text_image']),
+            'ocr_ready_count':sum(1 for item in items if item['ocr_status'] in {'ready','partial'}),
+            'undownloaded_count':sum(1 for item in items if not item.get('current_version')),
+        }
+
+    def document_media(self,parent_id):
+        self.require_ready()
+        p=store.parent(self.target,parent_id)
+        segments=media_binding.document_segments(p.get('body') or '',title=p.get('title') or '')
+        rows=store.list_article_media(self.target,parent_id,include_deleted=False)
+        items=[self._format_media_row(row,p,segments) for row in rows]
+        from ingestion.notice_cleaning import for_document
+        return {
+            'parent_document_id':parent_id,
+            'parent_title':p['title'],
+            'parent_fingerprint':p['content_fingerprint'],
+            'metadata':for_document(p).metadata,
+            'chunks':segments,
+            'media':items,
+            'summary':self._media_summary(items),
+        }
+
+    def update_media(self,asset_id,*,expected_parent=None,bound_segment_indices=None,manual_description=None,review_status=None):
+        self.require_ready()
+        asset=store.get(self.target,asset_id)
+        if not asset or asset.get('asset_role')!='article_media':raise ValueError('asset_not_found')
+        if asset['status']=='deleted' or asset.get('review_status')=='deleted':raise ValueError('asset_deleted')
+        p=store.parent(self.target,asset['parent_document_id'])
+        segments=media_binding.document_segments(p.get('body') or '',title=p.get('title') or '')
+        next_anchor=None
+        if bound_segment_indices is not None:
+            existing_anchor=json.loads(asset.get('anchor_json') or '{}')
+            next_anchor={
+                **existing_anchor,
+                'bound_anchors':media_binding.segments_to_anchors(segments,bound_segment_indices),
+                'manual_override':True,
+            }
+        updated,changed=store.update_media_metadata(
+            self.target,asset_id,expected_parent=expected_parent,
+            anchor=next_anchor,manual_description=manual_description,review_status=review_status,
+        )
+        index_status=None
+        if changed:
+            from retrieval import media_caption_index
+            index_status=media_caption_index.prepare_media_embeddings(self.target)
+        return {
+            'media':self._format_media_row(updated,p,segments),
+            'index_updated':changed,
+            'index_status':index_status,
+        }
+
+    def mark_media_reviewed(self,parent_id,*,expected_parent=None):
+        self.require_ready()
+        count=store.mark_document_media_reviewed(self.target,parent_id,expected_parent=expected_parent)
+        listing=self.document_media(parent_id)
+        return {'updated_count':count,'summary':listing['summary']}
+
+    def delete_media(self,asset_id,*,expected_parent=None,blacklist_duplicate=False,reason='duplicate_junk'):
+        self.require_ready()
+        outcome=store.soft_delete_media(
+            self.target,asset_id,expected_parent=expected_parent,
+            blacklist_duplicate=blacklist_duplicate,reason=reason,
+        )
+        if outcome['had_child_document']:
+            self.index_builder(self.target)
+        if outcome['had_caption']:
+            from retrieval import media_caption_index
+            media_caption_index.prepare_media_embeddings(self.target)
+        return {**outcome,'index_updated':bool(outcome['had_child_document'] or outcome['had_caption'])}
+
+    def fetch_media(self,asset_id,*,expected_parent=None):
+        self.require_ready()
+        asset=store.get(self.target,asset_id)
+        if not asset or asset.get('asset_role')!='article_media':raise ValueError('asset_not_found')
+        if asset['status']=='deleted' or asset.get('review_status')=='deleted':raise ValueError('asset_deleted')
+        if not asset.get('source_url'):raise ValueError('asset_source_unavailable')
+        p=store.parent(self.target,asset['parent_document_id'])
+        if expected_parent is not None and expected_parent!=p['content_fingerprint']:raise ValueError('asset_parent_changed')
+        if p['content_fingerprint']!=asset['parent_fingerprint']:raise ValueError('asset_parent_changed')
+        if not self.client:raise ValueError('asset_portal_unavailable')
+        blacklist=store.blacklist_hashes(self.target)
+        dl=self.client.call('download-asset',{
+            'url':asset['source_url'],'maximum':MAX_MEDIA_IMAGE_BYTES,'requireImage':True,'blacklistSha256':blacklist,
+        },timeout=35)
+        if dl.get('skipped'):
+            return {'asset_id':asset_id,'status':'skipped','reason':dl.get('reason') or 'media_blacklisted'}
+        raw=base64.b64decode(dl.get('bytes',''),validate=True)
+        if not 0<len(raw)<=MAX_MEDIA_IMAGE_BYTES:raise ValueError('asset_size_limit')
+        if store.is_blacklisted(self.target,sha256(raw).hexdigest()):
+            return {'asset_id':asset_id,'status':'skipped','reason':'media_blacklisted'}
+        parsed,thumb_raw=self._process_media_thumbnail(raw,asset['original_name'])
+        if parsed.get('filtered'):
+            return {'asset_id':asset_id,'status':'skipped','reason':parsed.get('reason') or 'filtered'}
+        verified_name=_infer_image_name(asset['original_name'],int(asset.get('display_order') or 0),
+                                        content_type=dl.get('content_type'),pillow_format=parsed.get('format'))
+        media_count=max(1,len(store.list_article_media(self.target,p['id'],include_deleted=False)))
+        suspected=media_binding.classify_suspected_text_image(
+            p.get('body') or '',width=parsed['width'],height=parsed['height'],media_count=media_count,
+        )
+        store.save_media_version(
+            self.target,asset_id,verified_name,raw,thumb_raw,
+            thumb_mime=parsed['thumb_mime'],width=parsed['width'],height=parsed['height'],
+            expected_parent=p['content_fingerprint'],suspected_text_image=suspected,
+        )
+        segments=media_binding.document_segments(p.get('body') or '',title=p.get('title') or '')
+        refreshed=next((row for row in store.list_article_media(self.target,p['id'],include_deleted=False) if row['id']==asset_id),None)
+        return {'asset_id':asset_id,'status':'media_ready','media':self._format_media_row(refreshed,p,segments) if refreshed else None}
+
+    def trigger_ocr(self,asset_id,*,expected_parent=None):
+        self.require_ready()
+        version,job_id,reused=store.begin_media_ocr(self.target,asset_id,expected_parent=expected_parent)
+        if not reused and job_id not in self.futures:
+            self.futures[job_id]=self.pool.submit(self._parse,asset_id,version['id'],job_id)
+        return {'asset_id':asset_id,'version_id':version['id'],'job_id':job_id,'reused':reused,'status':'queued'}
+
+    def list_media_blacklist(self):
+        self.require_ready()
+        return store.list_blacklist(self.target)
+
+    def remove_media_blacklist(self,sha256_hex):
+        self.require_ready()
+        removed=store.remove_blacklist(self.target,sha256_hex)
+        return {'sha256':sha256_hex,'removed':removed}
 
     def close(self):
         self.pool.shutdown(wait=True,cancel_futures=False)

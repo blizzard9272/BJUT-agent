@@ -14,11 +14,12 @@ import sys
 import warnings
 import zipfile
 
-VERSION = 'p33-assets-1'
+VERSION = 'p33-assets-2-cloud-ocr'
 MAX_BYTES = 5 * 1024 * 1024
 MAX_CHARS = 100000
 MAX_PIXELS = 24_000_000
-EXTENSIONS = {'.pdf','.doc','.docx','.xls','.xlsx','.jpg','.jpeg','.png','.html','.txt','.md'}
+EXTENSIONS = {'.pdf','.doc','.docx','.xls','.xlsx','.jpg','.jpeg','.png','.webp','.gif','.html','.txt','.md'}
+MEDIA_IMAGE_FORMATS = {'JPEG', 'PNG', 'WEBP', 'GIF'}
 OLE = bytes.fromhex('d0cf11e0a1b11ae1')
 
 
@@ -36,13 +37,14 @@ def table_text(rows):
 
 
 class Parser:
-    def __init__(self, output: Path):
+    def __init__(self, output: Path, *, ocr_provider='bailian'):
         self.output = Path(output).resolve()
         self.output.mkdir(parents=True, exist_ok=True)
         self.blocks = []
         self.warnings = []
         self.engine = None
         self.artifacts = []
+        self.ocr_provider = ocr_provider
 
     def add(self, kind, text, locator, **metadata):
         text = clean(text)
@@ -72,15 +74,23 @@ class Parser:
     def image(self, image, locator, *, page=None, image_name=None):
         from PIL import ImageOps
         import numpy as np
-        from rapidocr_onnxruntime import RapidOCR
         image = ImageOps.exif_transpose(image).convert('RGB')
         if image.width*image.height > MAX_PIXELS:
             raise ValueError('asset_image_pixel_limit')
         image.thumbnail((2400,3600))
         filename = image_name or f'image-{len(self.artifacts)+1:03d}.png'
         image.save(self.output/filename,format='PNG')
+        if self.ocr_provider == 'bailian':
+            while (self.output/filename).stat().st_size > 10*1024*1024:
+                image.thumbnail((max(1,int(image.width*.75)), max(1,int(image.height*.75))))
+                image.save(self.output/filename,format='PNG')
         self.artifacts.append(filename)
+        if self.ocr_provider == 'bailian':
+            self.add('image', '等待云端文字识别', locator, trusted=False, page=page,
+                     preview=filename, image_size=[image.width,image.height], ocr_pending=True)
+            return
         if self.engine is None:
+            from rapidocr_onnxruntime import RapidOCR
             # This pinned distribution contains its ONNX models; never accept a remote URL.
             import rapidocr_onnxruntime
             models = Path(rapidocr_onnxruntime.__file__).parent/'models'
@@ -340,14 +350,18 @@ class Parser:
         elif suffix=='.docx':self.docx(path)
         elif suffix=='.doc':self.legacy_doc(path)
         elif suffix in {'.xls','.xlsx'}:self.spreadsheet(path)
-        elif suffix in {'.jpg','.jpeg','.png'}:
+        elif suffix in {'.jpg','.jpeg','.png','.webp','.gif'}:
             from PIL import Image
             Image.MAX_IMAGE_PIXELS=MAX_PIXELS
             warnings.simplefilter('error',Image.DecompressionBombWarning)
+            expected_fmt={'.png':'PNG','.jpg':'JPEG','.jpeg':'JPEG','.webp':'WEBP','.gif':'GIF'}[suffix]
             with Image.open(path) as image:
-                if image.format not in {'PNG','JPEG'}:raise ValueError('asset_image_signature_invalid')
-                if image.format not in ({'PNG'} if suffix=='.png' else {'JPEG'}):
+                if image.format not in MEDIA_IMAGE_FORMATS:raise ValueError('asset_image_signature_invalid')
+                if image.format != expected_fmt:
                     self.warnings.append('图片扩展名与实际编码不同，按经解码验证的'+image.format+'内容读取；保留原件文件名。')
+                if image.format=='GIF':
+                    try:image.seek(0)
+                    except EOFError:pass
                 self.image(image.copy(),'原图')
         elif suffix in {'.txt','.md'}:self.add('text',raw.decode('utf-8-sig'),'全文')
         else:
@@ -399,11 +413,80 @@ def deny_network():
     socket.getaddrinfo=deny
 
 
+def _rgb_on_white(image):
+    from PIL import Image
+    if image.mode in {'RGBA', 'LA'} or (image.mode == 'P' and 'transparency' in image.info):
+        rgba = image.convert('RGBA')
+        canvas = Image.new('RGB', rgba.size, (255, 255, 255))
+        canvas.paste(rgba, mask=rgba.split()[3])
+        return canvas
+    return image.convert('RGB')
+
+
+def process_media_thumbnail(path, output_dir, *, max_size=(1280, 1600)):
+    """Decode untrusted image bytes, apply zero-cost junk filters, and write a re-encoded thumbnail."""
+    from PIL import Image, ImageOps, features
+    path = Path(path).resolve()
+    output_dir = Path(output_dir).resolve()
+    output_dir.mkdir(parents=True, exist_ok=True)
+    raw = path.read_bytes()
+    if not 0 < len(raw) <= MAX_BYTES:
+        raise ValueError('asset_size_limit')
+    Image.MAX_IMAGE_PIXELS = MAX_PIXELS
+    warnings.simplefilter('error', Image.DecompressionBombWarning)
+    try:
+        with Image.open(path) as opened:
+            fmt = opened.format
+            if fmt not in MEDIA_IMAGE_FORMATS:
+                raise ValueError('asset_image_signature_invalid')
+            if fmt == 'GIF':
+                try:
+                    opened.seek(0)
+                except EOFError:
+                    pass
+            image = ImageOps.exif_transpose(opened.copy())
+    except ValueError:
+        raise
+    except Exception:
+        raise ValueError('asset_image_signature_invalid') from None
+    width, height = int(image.width), int(image.height)
+    if width < 100 or height < 100:
+        return {'filtered': True, 'reason': 'small_image', 'width': width, 'height': height, 'format': fmt}
+    if (width / height > 6.0 and height < 180) or (height / width > 12.0 and width < 150):
+        return {'filtered': True, 'reason': 'decorative_strip', 'width': width, 'height': height, 'format': fmt}
+    thumb = _rgb_on_white(image)
+    thumb.thumbnail(max_size, Image.Resampling.LANCZOS)
+    use_webp = bool(features.check('webp'))
+    thumb_name = 'thumb.webp' if use_webp else 'thumb.png'
+    thumb_mime = 'image/webp' if use_webp else 'image/png'
+    thumb_path = output_dir / thumb_name
+    if use_webp:
+        thumb.save(thumb_path, format='WEBP', quality=82, method=4)
+    else:
+        thumb.save(thumb_path, format='PNG', optimize=True)
+    thumb_sha = sha256(thumb_path.read_bytes()).hexdigest()
+    return {
+        'filtered': False,
+        'format': fmt,
+        'width': width,
+        'height': height,
+        'thumb_name': thumb_name,
+        'thumb_mime': thumb_mime,
+        'thumb_sha256': thumb_sha,
+    }
+
+
 def main():
     request=json.loads(sys.stdin.buffer.read(16384))
     deny_network()
     try:
-        result=Parser(Path(request['output'])).parse(Path(request['path']),request['name'])
+        if request.get('operation')=='media_thumbnail':
+            result=process_media_thumbnail(Path(request['path']),Path(request['output']))
+        else:
+            provider = request.get('ocr_provider', 'bailian')
+            if request.get('local_inference_allowed') is False and provider != 'bailian':
+                raise ValueError('asset_local_ocr_disabled')
+            result=Parser(Path(request['output']),ocr_provider=provider).parse(Path(request['path']),request['name'])
     except Exception as error:
         code=str(error) if isinstance(error,ValueError) and re.fullmatch(r'asset_[a-z_]+',str(error)) else 'asset_parse_failed'
         result={'error':code,'error_type':type(error).__name__}

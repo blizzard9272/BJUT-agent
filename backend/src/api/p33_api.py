@@ -116,22 +116,28 @@ def load_material_rows(target) -> list[dict]:
                 n.category AS portal_category_raw,n.source_key AS portal_source_key
             FROM documents d
             LEFT JOIN p33_notices n ON n.document_id=d.id AND d.source_kind='web'
-            ORDER BY d.id''').fetchall()
+            ORDER BY d.published_at DESC NULLS LAST,d.collected_at DESC NULLS LAST,d.id DESC''').fetchall()
     scope = policy(target) or {}
-    from persistence.asset_store import available as assets_available
+    from persistence.asset_store import available as assets_available, media_review_summary_by_document
+    media_summary = {}
     if assets_available(target):
         with closing(store.connect(target)) as connection:
             derived_ids = {row['child_document_id'] for row in connection.execute('SELECT child_document_id FROM p33_asset_versions WHERE child_document_id IS NOT NULL').fetchall()}
         rows = [row for row in rows if row['id'] not in derived_ids]
+        media_summary = media_review_summary_by_document(target)
     result = []
     for raw in rows:
         row = dict(raw)
         portal_relation = row.pop('portal_source_key') is not None and row['source_kind'] == 'web'
         row.update(source_metadata(row))
+        summary = media_summary.get(row['id'], {})
         row.update({
             'space_id': scope.get('space_id'),
             'data_domain': scope.get('data_domain', 'internal_personal'),
             '_portal_relation_exists': portal_relation,
+            'media_total': int(summary.get('media_total', 0)),
+            'media_pending_count': int(summary.get('media_pending_count', 0)),
+            'media_suspected_text_count': int(summary.get('media_suspected_text_count', 0)),
         })
         row['enabled'] = bool(row['enabled'])
         result.append(row)
@@ -150,6 +156,9 @@ def make_router(service, target):
             'portal_category_raw': raw_category,
             'portal_category': canonical_portal_category(raw_category) if is_portal else None,
             'is_portal_document': is_portal,
+            'media_total': int(value.get('media_total') or 0),
+            'media_pending_count': int(value.get('media_pending_count') or 0),
+            'media_suspected_text_count': int(value.get('media_suspected_text_count') or 0),
         })
         return value
 
@@ -159,11 +168,17 @@ def make_router(service, target):
         source_kind: Annotated[Literal['web', 'file'] | None, Query()] = None,
         enabled: Annotated[bool | None, Query()] = None,
         portal_category: Annotated[str, Query(max_length=40)] = 'all',
+        published_from: Annotated[date | None, Query()] = None,
+        published_to: Annotated[date | None, Query()] = None,
+        media_review: Annotated[Literal['all', 'pending', 'suspected_text', 'has_media'], Query()] = 'all',
     ) -> dict:
         valid_categories = {'all', 'non_portal', *PORTAL_CATEGORIES}
         if portal_category not in valid_categories:
             raise HTTPException(status_code=422, detail={'code': 'portal_category_invalid',
                                                           'message': '门户栏目筛选值无效。'})
+        if published_from and published_to and published_from > published_to:
+            raise HTTPException(status_code=422, detail={'code': 'published_date_range_invalid',
+                                                          'message': '开始日期不能晚于结束日期。'})
 
         rows = [classify_material_row(row) for row in load_material_rows(target)]
         needle = (q or '').strip().casefold()
@@ -171,6 +186,13 @@ def make_router(service, target):
                 if (not needle or needle in row['title'].casefold())
                 and (source_kind is None or row['source_kind'] == source_kind)
                 and (enabled is None or row['enabled'] is enabled)]
+        if published_from or published_to:
+            # documents.published_at stores calendar dates as ISO text.
+            lower = published_from.isoformat() if published_from else None
+            upper = published_to.isoformat() if published_to else None
+            base = [row for row in base if row['published_at']
+                    and (lower is None or row['published_at'] >= lower)
+                    and (upper is None or row['published_at'] <= upper)]
         category_counts = {category: 0 for category in PORTAL_CATEGORIES}
         for row in base:
             if row['portal_category'] in category_counts:
@@ -188,14 +210,27 @@ def make_router(service, target):
             selected = base
         else:
             selected = [row for row in base if row['portal_category'] == portal_category]
+        media_review_counts = {
+            'all': len(selected),
+            'pending': sum(1 for row in selected if int(row.get('media_pending_count') or 0) > 0),
+            'suspected_text': sum(1 for row in selected if int(row.get('media_suspected_text_count') or 0) > 0),
+            'has_media': sum(1 for row in selected if int(row.get('media_total') or 0) > 0),
+        }
+        if media_review == 'pending':
+            selected = [row for row in selected if int(row.get('media_pending_count') or 0) > 0]
+        elif media_review == 'suspected_text':
+            selected = [row for row in selected if int(row.get('media_suspected_text_count') or 0) > 0]
+        elif media_review == 'has_media':
+            selected = [row for row in selected if int(row.get('media_total') or 0) > 0]
         return {'items': selected, 'total': len(selected), 'total_documents': len(rows),
-                'portal_categories': options}
+                'portal_categories': options, 'media_review_counts': media_review_counts}
 
     def client_error(error: PortalError):
         code = service.collector_startup_error if error.code == 'collector_unavailable' and service.collector_startup_error else error.code
-        status = 409 if code in {'login_required', 'portal_access_not_confirmed', 'destination_unverified',
+        status = 409 if code in {'portal_disabled', 'login_required', 'portal_access_not_confirmed', 'destination_unverified',
                                       'destination_dns_changed', 'destination_scope_denied', 'destination_address_unsafe'} else 503
         raise HTTPException(status_code=status, detail={'code': code, 'stage': error.stage, 'message': {
+            'portal_disabled': '当前采集配置已关闭门户，请先调整本机采集配置。',
             'login_required': '请在独立校园门户窗口登录后重试。',
             'portal_access_not_confirmed': '门户访问尚未确认，请完成登录后重试。',
             'destination_unverified': '门户目的地址尚未核验，请确认显示的校园地址与 IP 后再允许。',

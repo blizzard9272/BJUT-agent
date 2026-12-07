@@ -1,12 +1,13 @@
 <script setup>
-import { ref, watch, onBeforeUnmount, nextTick } from 'vue'
+import { computed, ref, watch, onBeforeUnmount, nextTick } from 'vue'
 import AttachmentEvidence from './AttachmentEvidence.vue'
 const props = defineProps({ documentId: Number, fingerprint: String, route: String })
 const rows = ref([]), loading = ref(false), busy = ref(false), error = ref(''), notice = ref('')
+const visibleRows = computed(() => rows.value.filter(row => row.asset_role !== 'article_media' || (row.blocks && row.blocks.length > 0)))
 const selected = ref(null), content = ref(null), selectedBlock = ref(''), history = ref([]), uploadInput = ref(null)
 const reader=ref(null)
 let timer, generation = 0, replacement = null
-const names = { original_only: '原件已收录，内容未解析', discovered: '待获取原件', permission_required: '来源待核验', queued: '等待处理', running: '正在解析', indexing: '正在准备检索', ready: '可用于问答', partial: '部分内容可用于问答', needs_review: '原件已保存，内容需核对', failed: '处理未完成', index_failed: '原件已保存，暂不可检索', interrupted: '处理已中断，可继续', stale: '通知已变化，需重新发现', unsupported:'格式暂不支持自动解析' }
+const names = { original_only: '原件已收录，内容未解析', discovered: '待获取原件', permission_required: '来源待核验', media_ready: '正文配图（可在「配图审核与绑定」管理）', queued: '等待处理', running: '正在解析', indexing: '正在准备检索', ready: '可用于问答', partial: '部分内容可用于问答', needs_review: '原件已保存，内容需核对', failed: '处理未完成', index_failed: '原件已保存，暂不可检索', interrupted: '处理已中断，可继续', stale: '通知已变化，需重新发现', unsupported:'格式暂不支持自动解析' }
 async function request(url, options = {}) {
   const response = await fetch(url, { ...options, headers: { 'X-Parent-Fingerprint': props.fingerprint || '', ...(options.headers || {}) } })
   const data = await response.json().catch(() => ({}))
@@ -96,8 +97,8 @@ onBeforeUnmount(() => { generation++; clearTimeout(timer) })
     <div class="asset-heading"><div><h3 id="asset-heading">图片、表格与附件</h3><p class="source-meta">原件独立保存，并与本条通知关联。仅可靠解析内容参与问答。</p></div><div class="asset-buttons"><button type="button" class="btn" :disabled="busy || loading" @click="discover">发现图片及附件</button><button type="button" class="btn" :disabled="busy" @click="chooseFile()">上传并关联</button><button type="button" class="btn" :disabled="loading" @click="load">刷新状态</button></div></div>
     <input ref="uploadInput" type="file" accept=".pdf,.doc,.docx,.xls,.xlsx,.jpg,.jpeg,.png,.txt,.md" hidden @change="upload">
     <p v-if="error" class="asset-error" role="alert">{{ error }}</p><p v-if="notice" role="status">{{ notice }}</p><p v-if="loading" role="status">正在读取附件状态…</p>
-    <p v-if="!loading && !rows.length && !error" class="source-meta">尚未登记附件。可检查原通知，或上传本机原件并关联。</p>
-    <article v-for="row in rows" :key="row.id" class="asset-card">
+    <p v-if="!loading && !visibleRows.length && !error" class="source-meta">尚未登记附件。可检查原通知，或上传本机原件并关联。</p>
+    <article v-for="row in visibleRows" :key="row.id" class="asset-card">
       <div class="asset-file-heading"><span class="asset-file-type" aria-hidden="true">{{ row.original_name.split('.').pop().toUpperCase() }}</span><strong>{{ row.original_name }}</strong><span class="badge">{{ names[row.status] || row.status }}</span></div>
       <p class="source-meta">{{ row.source_mode === 'local' ? '本机提供的关联附件' : `通知内资源 · ${row.source_host}` }}</p>
       <p v-if="row.content_scope === 'unread'" class="source-meta">附件内容尚未读取，不能据此回答内部条款或数据；可依据所属通知说明用途。</p>

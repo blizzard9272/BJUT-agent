@@ -18,6 +18,16 @@ from agent.rag_state import connect, Store, STATE_VERSION, MAX_THREADS, MAX_REQU
 SCHEMA_VERSION = 2
 
 
+def graph_version_for(target):
+    """Freeze the candidate only for configured cloud conversation spaces."""
+    from security.cloud_scope import configuration
+    from agent.cloud_intent import EVIDENCE_GRAPH_VERSION, GRAPH_VERSION, LEGACY_GRAPH_VERSION
+    from retrieval.evidence_retrieval import configuration as evidence_configuration
+    if not configuration(target):
+        return LEGACY_GRAPH_VERSION
+    return EVIDENCE_GRAPH_VERSION if evidence_configuration(target) else GRAPH_VERSION
+
+
 def personal_scope(target):
     value = policy(target) or {}
     if value.get('data_domain') != 'internal_personal' or value.get('external_allowed'):
@@ -133,8 +143,12 @@ class Conversations:
         return {'items': rows[:limit], 'next_cursor': rows[limit-1]['thread_id'] if len(rows)>limit else None,
                 'space_id': scope['space_id']}
 
-    def prepare(self, query, thread_id=None, client_token=None, web=False):
+    def prepare(self, query, thread_id=None, client_token=None, web=None):
         scope = self.ready()
+        graph_version = graph_version_for(self.target)
+        from agent.cloud_intent import AUTO_ROUTING_GRAPHS, LEGACY_GRAPH_VERSION, routing_for
+        routing = routing_for(web) if graph_version in AUTO_ROUTING_GRAPHS else None
+        stored_web = web if graph_version in AUTO_ROUTING_GRAPHS else bool(web)
         tid = thread_id or uuid4().hex
         with self.lease(tid), connect(self.target) as c, c.transaction():
             c.execute('SELECT pg_advisory_xact_lock(6806192027)')
@@ -145,10 +159,22 @@ class Conversations:
                     self._thread(c, previous['thread_id'], scope)
                     check_request(self.target, previous['request_id'])
                     try:
-                        stored_web = json.loads(previous['input_json'] or '{}').get('web') is True
+                        stored_input = json.loads(previous['input_json'] or '{}')
                     except ValueError:
-                        stored_web = False
-                    if previous['query'] != query or stored_web != bool(web) or (thread_id and previous['thread_id'] != thread_id):
+                        stored_input = {}
+                    prior_web = stored_input.get('web')
+                    prior_routing = stored_input.get('routing') or routing_for(prior_web)
+                    prior_version = stored_input.get('graph_version', LEGACY_GRAPH_VERSION)
+                    same_request = (previous['query'] == query
+                                    and not (thread_id and previous['thread_id'] != thread_id))
+                    if prior_version == graph_version and routing is not None:
+                        same_request = (same_request and prior_web == stored_web
+                                        and prior_routing == routing)
+                    elif web is not None and prior_web is not None:
+                        # An older request keeps its stored explicit flag; only an
+                        # explicit disagreement from a legacy client is a conflict.
+                        same_request = same_request and bool(web) == bool(prior_web)
+                    if not same_request:
                         raise ModelError('rag_step_conflict')
                     return {'request_id': previous['request_id'], 'thread_id': previous['thread_id'], 'reused': True}
             if thread_id:
@@ -173,7 +199,9 @@ class Conversations:
                 raise ModelError('conversation_turn_limit')
             rid = uuid4().hex
             c.execute('INSERT INTO p2_requests(request_id,thread_id,query,input_json,created_at) VALUES(%s,%s,%s,%s,%s)',
-                      (rid, tid, query, json.dumps({'query': query, 'web': bool(web)}, ensure_ascii=False), time.time()))
+                      (rid, tid, query, json.dumps({'query': query, 'web': stored_web,
+                                                   'routing': routing,
+                                                   'graph_version': graph_version}, ensure_ascii=False), time.time()))
             bind_request(c, rid, stamp(self.target))
             seq = c.execute('SELECT COALESCE(max(turn_no),0)+1 AS n FROM p33_conversation_turns WHERE thread_id=%s', (tid,)).fetchone()['n']
             c.execute('INSERT INTO p33_conversation_turns(request_id,thread_id,turn_no,client_token) VALUES(%s,%s,%s,%s)',
@@ -204,11 +232,27 @@ class Conversations:
                                 'WHERE t.request_id=%s AND t.thread_id=%s', (request_id, thread_id)).fetchone()
                 if not row:
                     raise ModelError('rag_request_unknown')
+                try:
+                    request_input = json.loads(row['input_json'] or '{}')
+                except ValueError:
+                    request_input = {}
+                client_web = web
                 if web is None:
-                    try:
-                        web = json.loads(row['input_json'] or '{}').get('web') is True
-                    except ValueError:
-                        web = False
+                    web = request_input.get('web') is True
+                from agent.cloud_intent import LEGACY_GRAPH_VERSION, AUTO_ROUTING_GRAPHS, routing_for
+                graph_version = request_input.get('graph_version', LEGACY_GRAPH_VERSION)
+                stored_web = request_input.get('web') if 'web' in request_input else None
+                if graph_version in AUTO_ROUTING_GRAPHS:
+                    routing = request_input.get('routing') or routing_for(stored_web)
+                    if client_web is not None and stored_web is None:
+                        raise ModelError('rag_step_conflict')
+                    if client_web is not None and stored_web is not None and bool(client_web) != bool(stored_web):
+                        raise ModelError('rag_step_conflict')
+                else:
+                    routing = None
+                    if client_web is not None and bool(client_web) != (stored_web is True):
+                        raise ModelError('rag_step_conflict')
+                    web = stored_web is True
             from agent.rag_agent import ask
             from agent.rag_graph import error_result
             from persistence.rag_budget import BudgetError
@@ -218,8 +262,13 @@ class Conversations:
                 Store(self.target).get(request_id, thread_id)
                 token = current_turn.set(load(self.target, request_id, thread_id))
                 try:
-                    result = ask(query, self.target, thread_id=thread_id, request_id=request_id,
-                                 explicit_retry=explicit_retry, web=bool(web))
+                    if graph_version in AUTO_ROUTING_GRAPHS:
+                        result = ask(query, self.target, thread_id=thread_id, request_id=request_id,
+                                     explicit_retry=explicit_retry, routing=routing,
+                                     graph_version=graph_version)
+                    else:
+                        result = ask(query, self.target, thread_id=thread_id, request_id=request_id,
+                                     explicit_retry=explicit_retry, web=bool(web), graph_version=graph_version)
                 except (ModelError, BudgetError) as error:
                     # Pre-send refusals (web disabled, quota, missing configuration)
                     # become a stored failure instead of a request stuck in running.
@@ -256,7 +305,8 @@ class Conversations:
                 present_sources(result, self.target)
                 agent = result.get('agent') or {}
                 kept = {key: result[key] for key in ('kind','query','status','message','paragraphs','sources','unknowns','retrieval','error_code') if key in result}
-                public = {key: agent[key] for key in ('web','web_notice','model_location') if key in agent}
+                public = {key: agent[key] for key in ('web','web_notice','model_location','candidate',
+                                                     'history_compatibility') if key in agent}
                 if public:
                     kept['agent'] = public
                 result = kept
@@ -265,8 +315,13 @@ class Conversations:
         except (KeyError, ValueError):
             stored = {}
         web = isinstance(stored, dict) and stored.get('web') is True
+        routing = (stored.get('routing') if isinstance(stored, dict) else None)
+        if routing is None:
+            from agent.cloud_intent import routing_for
+            routing = routing_for(stored.get('web') if isinstance(stored, dict) and 'web' in stored else None)
         return {'request_id': row['request_id'], 'thread_id': row['thread_id'], 'turn_no': row['turn_no'],
                 'query': row['query'], 'created_at': row['created_at'], 'status': status, 'web': web,
+                'routing': routing,
                 'can_retry': not running and not expired and row['status'] != 'done',
                 'explicit_retry': row['status'] in {'uncertain','running'}, 'sources_valid': sources_valid, 'result': result}
 

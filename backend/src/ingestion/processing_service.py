@@ -184,10 +184,10 @@ class ProcessingManager:
         if not row:raise ValueError('processing_issue_unavailable')
         return {**self.public(row),'attempts':self.repo.attempts(key)}
 
-    def save_notice(self,notice,run_id,namespace='normal'):
+    def save_notice(self,notice,run_id,namespace='normal',*,media_budget=None):
         namespace='backfill' if namespace=='backfill' else 'normal'
         try:
-            return self.service.save_notice_with_assets(notice,run_id)
+            return self.service.save_notice_with_assets(notice,run_id,media_budget=media_budget)
         except Exception:
             digest=self.repo.snapshot(notice)
             try:prior=store.notice_for_url(self.service.target,notice['url'])
@@ -212,6 +212,18 @@ class ProcessingManager:
             self.record_event(stage='keyword',reason='keyword_index_failed',source='personal-catalogue',
                 title='个人资料域关键词索引',run_id=run_id,payload={'namespace':namespace},event=run_id)
             return {'keyword':'failed','vector':'not_attempted'}
+        from retrieval.evidence_retrieval import configuration
+        if configuration(self.service.target):
+            from retrieval.index_maintenance import status
+            dense = status(self.service.target)
+            if dense['status'] == 'ready':
+                self.repo.resolve_catalogue_stage('vector', state['checksum'])
+                return {'keyword': 'ready', 'vector': 'ready'}
+            reason = dense.get('reason') or 'dense_index_not_ready'
+            self.record_event(stage='vector', reason=reason, source='personal-catalogue',
+                fingerprint=state['checksum'], title='个人资料域本地语义索引', run_id=run_id,
+                payload={'namespace': namespace}, event=run_id)
+            return {'keyword': 'ready', 'vector': 'degraded', 'reason': reason}
         from agent.rag_steps import current_step
         outer=current_step.get()
         token=current_step.set({'deadline':min(time.time()+120,deadline or float('inf'),(outer or {}).get('deadline',float('inf'))),

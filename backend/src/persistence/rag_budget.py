@@ -13,9 +13,9 @@ POLICY = {
     "max_embedding_requests": 300, "max_embedding_items": 300,
     "max_firecrawl_searches": 20, "max_firecrawl_reads": 60,
     "max_firecrawl_credits": 100,
-    "model": "qwen3.7-flash-2026-07-15", "embedding_model": "text-embedding-v4",
+    "model": "deepseek-v4.1-flash", "embedding_model": "text-embedding-v4",
     "dimensions": 1024, "region": "cn-beijing",
-    "model_input_yuan_per_million": "0.2", "model_output_yuan_per_million": "0.8",
+    "model_input_yuan_per_million": "2", "model_output_yuan_per_million": "8",
     "embedding_yuan_per_million": "0.5", "firecrawl_search_credits_per_5_results": 2,
     "firecrawl_basic_read_credits_per_page": 1,
 }
@@ -110,7 +110,22 @@ class RagBudget:
         with closing(_db(self.path)) as c:
             row = c.execute("SELECT run_id,policy_json FROM rag_run WHERE singleton=1").fetchone()
         expected = json.dumps(POLICY, sort_keys=True, separators=(",", ":"))
-        if row is None or row["run_id"] != self.run_id or row["policy_json"] != expected:
+        matches = row is not None and row['policy_json'] == expected
+        if row is not None and not matches:
+            # A deployment may pin the pre-existing immutable ledger policy.
+            # Model prices and cloud batch limits still use their own current
+            # authorization checks; this never rewrites policy or usage rows.
+            from hashlib import sha256
+            filename = os.environ.get('BJUT_RUNTIME_FILE')
+            try:
+                runtime = json.loads(Path(filename).read_text('utf-8')) if filename else {}
+                pin = runtime.get('rag_budget_policy_sha256')
+                matches = (Path(runtime['target']).resolve() == self.path.resolve()
+                           and runtime['rag_budget_run_id'] == self.run_id
+                           and pin == sha256(row['policy_json'].encode()).hexdigest())
+            except (OSError, ValueError, KeyError, TypeError):
+                matches = False
+        if row is None or row["run_id"] != self.run_id or not matches:
             raise BudgetError("rag_budget_unavailable")
 
     def reserve(self, provider, request_type, *, payload_bytes=0, units=1, max_output_tokens=1200,
@@ -160,7 +175,7 @@ class RagBudget:
                     # Cloud grants are approved per batch; count this batch only,
                     # so a fresh authorization cannot inherit an older batch's usage.
                     count = c.execute("SELECT COUNT(*) FROM rag_requests WHERE provider='model' AND model_batch=?", (cloud['batch_id'],)).fetchone()[0]
-                    if provider=='model' and (model != cloud['model'] or count >= cloud['max_calls']):
+                    if provider=='model' and (model != cloud['model'] or (cloud['max_calls'] is not None and count >= cloud['max_calls'])):
                         raise BudgetError('rag_budget_exhausted')
                     if cloud.get('embedding'):
                         from security.cloud_embedding import enforce_budget
@@ -296,11 +311,11 @@ class RagBudget:
                 'model_requests':model_count,'embedding_requests':counts['embedding'],'embedding_items':embed_items,
                 'firecrawl_searches':counts['firecrawl_search'],'firecrawl_reads':counts['firecrawl_read'],
                 'firecrawl_credits':credits,'cost_yuan_reserved_or_actual':str(total_cost),
-                'remaining':{'model_requests':max(0,cloud['max_calls']-model_count),
-                    'embedding_requests':batch['max_embedding_requests']-counts['embedding'],
-                    'embedding_items':batch['max_embedding_items']-embed_items,
-                    'embedding_token_upper_bound':batch['max_embedding_token_upper_bound']-sum(r['payload_bytes'] for r in rows if r['provider']=='embedding'),
-                    'yuan':str(max(Decimal(0),Decimal(batch['max_cost_yuan'])-total_cost)),**web_remaining}}
+                'remaining':{'model_requests':max(0,cloud['max_calls']-model_count) if cloud['max_calls'] is not None else None,
+                    'embedding_requests':batch['max_embedding_requests']-counts['embedding'] if batch['max_embedding_requests'] is not None else None,
+                    'embedding_items':batch['max_embedding_items']-embed_items if batch['max_embedding_items'] is not None else None,
+                    'embedding_token_upper_bound':batch['max_embedding_token_upper_bound']-sum(r['payload_bytes'] for r in rows if r['provider']=='embedding') if batch['max_embedding_token_upper_bound'] is not None else None,
+                    'yuan':str(max(Decimal(0),Decimal(batch['max_cost_yuan'])-total_cost)) if batch['max_cost_yuan'] is not None else None,**web_remaining}}
         return {"run_id": self.run_id, "policy": POLICY, "limits_enforced": LIMITS_ENFORCED, **web_remaining,
                 "model_requests": counts["model"], "embedding_requests": counts["embedding"],
                 "embedding_items": embed_items, "firecrawl_searches": counts["firecrawl_search"], "firecrawl_reads": counts["firecrawl_read"],

@@ -1,0 +1,1 @@
+{"version": 2, "enabled": true, "domains": ["bjut.edu.cn"], "limits": {"searches_per_request": 1, "reads_per_request": 3, "tool_rounds": 5, "timeout_seconds": 25}, "daily": {"max_searches": 2, "max_reads": 4, "max_credits": 6}}

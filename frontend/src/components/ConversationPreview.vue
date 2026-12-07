@@ -4,8 +4,34 @@ import MarkdownContent from './MarkdownContent.vue'
 import AnswerAssetImages from './AnswerAssetImages.vue'
 import UnreadAttachments from './UnreadAttachments.vue'
 import { buildAnswerPresentation } from '../answerPresentation'
-const props = defineProps({ question: String, answer: Object, retrieval: Object, generated: Object, mode: String, loading: Boolean, web: Boolean, error: String, checking: Boolean, retryable: { type: Boolean, default: true } })
+const props = defineProps({ question: String, answer: Object, retrieval: Object, generated: Object, mode: String, loading: Boolean, error: String, checking: Boolean, retryable: { type: Boolean, default: true } })
 const presentation = computed(() => buildAnswerPresentation(props.generated))
+const answerSourceIds = computed(() => {
+  const seen = new Set()
+  const ids = []
+  for (const paragraph of presentation.value.paragraphs || []) {
+    for (const id of paragraph.source_ids || []) {
+      if (seen.has(id)) continue
+      seen.add(id)
+      ids.push(id)
+    }
+  }
+  return ids
+})
+const candidate = computed(() => props.generated?.agent?.candidate || null)
+const review = computed(() => candidate.value?.semantic_review || null)
+const sourceKinds = computed(() => {
+  const sources = props.generated?.sources || []
+  const kinds = []
+  if (sources.some(source => source.origin === 'local')) kinds.push('本地资料')
+  if (sources.some(source => source.origin === 'external')) kinds.push('北工大官网')
+  if (sources.some(source => source.origin === 'portal')) kinds.push('校园门户')
+  return kinds
+})
+const webNotice = computed(() => props.generated?.agent?.web?.notice
+  || props.generated?.agent?.web_notice
+  || candidate.value?.routing?.web_notice
+  || '')
 const webTrace = computed(() => {
   const trace = props.generated?.agent?.web?.trace
   if (!trace) return null
@@ -26,13 +52,18 @@ defineEmits(['source', 'focus', 'copy', 'retry'])
       <div class="assistant-message"><img class="assistant-avatar" src="/assets/svg/bjut-seal.svg" alt="北工大信息助手"><div class="answer-content">
         <template v-if="error"><p role="alert">{{ error }}</p><button v-if="retryable" type="button" class="btn" @click="$emit('retry')">{{ mode === 'qa' ? '重试回答' : '重试检索' }}</button></template>
         <div v-else-if="loading" class="answer-loading" role="status">
-          <span>{{ web ? '正在联网检索并读取公开官网…' : mode === 'qa' ? '正在整理相关资料' : '正在查找相关资料' }}</span>
+          <span>{{ mode === 'qa' ? '正在判断问题并查找所需资料…' : '正在查找相关资料' }}</span>
           <span class="loading-dots" aria-hidden="true"><i></i><i></i><i></i></span>
         </div>
         <template v-else>
         <template v-if="generated">
           <p v-if="generated.status !== 'ok' && generated.status !== 'no_results'" :role="generated.status === 'error' ? 'alert' : 'status'">{{ generated.message }}</p>
-          <p v-if="generated.agent?.web_notice" class="source-meta agent-web-notice" role="status">{{ generated.agent.web_notice }}</p>
+          <p v-if="webNotice" class="source-meta agent-web-notice" role="status">{{ webNotice }}</p>
+          <p v-if="sourceKinds.length || review" class="source-meta answer-usage" role="status">
+            <template v-if="sourceKinds.length">本轮来源：{{ sourceKinds.join(' + ') }}。</template>
+            <template v-else-if="candidate?.routing?.mode === 'knowledge'">本轮为常识解释，未使用检索来源。</template>
+            <template v-if="review"> {{ review.triggered ? '已执行语义复核。' : '无需语义复核。' }}</template>
+          </p>
           <p v-if="generated.agent?.web?.enabled && generated.agent.web.reads > 0" class="source-meta" role="status">已读取 {{ generated.agent.web.reads }} 个公开官网页面作为来源。</p>
           <details v-if="webTrace" class="web-trace">
             <summary>查看本轮检索过程（{{ webTrace.pages.length }} 页）</summary>
@@ -68,11 +99,11 @@ defineEmits(['source', 'focus', 'copy', 'retry'])
             <p v-if="paragraph.subjectTitle" class="generated-subject-title"><strong>{{ paragraph.subjectTitle }}</strong></p>
             <p v-for="context in paragraph.scope_contexts" :key="context" class="source-meta">本段所属上文（原文）：{{ context }}</p>
             <MarkdownContent :content="paragraph.text" />
-            <AnswerAssetImages :sources="generated.sources" :source-ids="paragraph.source_ids" />
             <div class="paragraph-citations" aria-label="本段来源">
               <button v-for="id in paragraph.source_ids" :key="id" type="button" class="citation" :aria-label="`查看回答来源${id}`" :aria-busy="checking" @click="$emit('source', generated.sources.findIndex(source => source.citation_id === id))">[{{ id }}]</button>
             </div>
           </section>
+          <AnswerAssetImages :sources="generated.sources" :source-ids="answerSourceIds" />
           <UnreadAttachments :sources="generated.sources" />
           <section v-if="generated.unknowns.length" class="answer-unknowns" aria-label="本轮资料范围与待确认事项">
             <p class="answer-unknowns-title">本轮资料范围与待确认事项：</p>

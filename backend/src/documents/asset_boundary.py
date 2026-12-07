@@ -12,6 +12,10 @@ def card(target, asset_id):
     asset = store.get(target, asset_id)
     if not asset:
         raise ValueError('asset_not_found')
+    if (asset.get('asset_role') == 'article_media'
+            or asset.get('status') in {'media_ready', 'deleted'}
+            or asset.get('review_status') == 'deleted'):
+        return None
     parent = store.parent(target, asset['parent_document_id'])
     if asset['parent_fingerprint'] != parent['content_fingerprint']:
         raise ValueError('asset_parent_changed')
@@ -43,7 +47,8 @@ def requested(target, query, focus_ids=()):
     with engine_for(str(target)).connect() as connection:
         rows = connection.exec_driver_sql('''SELECT a.id,a.original_name,a.parent_document_id,
             p.title AS parent_title FROM p33_assets a JOIN documents p ON p.id=a.parent_document_id
-            WHERE p.enabled=1''').mappings().all()
+            WHERE p.enabled=1 AND COALESCE(a.asset_role, 'attachment') != 'article_media'
+            AND a.status NOT IN ('media_ready', 'deleted')''').mappings().all()
     named = {row['original_name'] for row in rows
              if re.search(re.escape(row['original_name']) + r'(?![A-Za-z0-9.])', query, re.I)}
     parents = {row['parent_document_id'] for row in rows if row['parent_title'] in query}

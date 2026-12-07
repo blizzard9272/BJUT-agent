@@ -147,14 +147,22 @@ def _write_private_json(path: Path, value: dict) -> None:
 
 
 class PersonalService:
-    def save_notice_with_assets(self, notice, run_id, **options):
+    def save_notice_with_assets(self, notice, run_id, *, media_budget=None, **options):
         outcome = store.upsert_notice(self.target, notice, run_id, **options)
         if notice.get('content_assets'):
             try:
                 from persistence import asset_store
                 if asset_store.available(self.target):
                     parent = store.notice_for_url(self.target, notice['url'])
-                    if parent: self.assets.register_notice(notice, parent['document_id'])
+                    if parent:
+                        from documents.asset_policy import MAX_MEDIA_BYTES_PER_RUN
+                        budget = media_budget if media_budget is not None else {'remaining_bytes': MAX_MEDIA_BYTES_PER_RUN}
+                        self.assets.register_notice(
+                            notice,
+                            parent['document_id'],
+                            auto_fetch_media=outcome in {'added', 'updated'},
+                            media_budget=budget,
+                        )
             except Exception:
                 # The notice is committed; an asset problem must not be reported as lost body text.
                 if self.processing:
@@ -220,6 +228,11 @@ class PersonalService:
         from retrieval.search import IndexUnavailable, build_index, load_snapshot
         try:
             load_snapshot(self.target)
+            from retrieval.evidence_retrieval import configuration
+            if configuration(self.target):
+                from retrieval.index_maintenance import status, retry
+                if status(self.target)['status'] != 'ready':
+                    return retry(self.target)
             return {'status': 'ready', 'reused': True}
         except IndexUnavailable:
             # Rebuild only after a missing, stale, or invalid cache; routine restart
@@ -398,6 +411,8 @@ class PersonalService:
             failures = [{'index': row.get('index'), 'stage': 'read', 'reason': row.get('reason')}
                         for row in data.get('failures') or []]
             documents, seen, changed = [], set(), False
+            from documents.asset_policy import MAX_MEDIA_BYTES_PER_RUN
+            media_budget = {'remaining_bytes': MAX_MEDIA_BYTES_PER_RUN}
             summary.update(listed_count=int(data.get('listed_count', selected)), notices_read=len(notices),
                            request_count=int(data.get('request_count', 0)), pages_seen=1)
             for index, notice in enumerate(notices):
@@ -407,7 +422,7 @@ class PersonalService:
                     notice['url'] = validate_portal_url(notice['url'], self.home / 'private')
                     if notice['url'] in seen: raise ValueError('duplicate_notice_url')
                     seen.add(notice['url'])
-                    outcome = self.save_notice_with_assets(notice, run_id)
+                    outcome = self.save_notice_with_assets(notice, run_id, media_budget=media_budget)
                     row = store.notice_for_url(self.target, notice['url'])
                     saved = store.get_notice(self.target, row['document_id'])
                     if saved['body'] != notice['body'].strip() or saved['title'] != notice['title']:
@@ -889,6 +904,8 @@ class PersonalService:
                                                for item in notices)
                     changed = False
                     save_errors = []
+                    from documents.asset_policy import MAX_MEDIA_BYTES_PER_RUN
+                    media_budget = {'remaining_bytes': MAX_MEDIA_BYTES_PER_RUN}
                     for notice in notices:
                         if cancel.is_set():
                             save_errors.append('cancelled')
@@ -905,7 +922,7 @@ class PersonalService:
                             if notice['category'] != pending_category:
                                 raise ValueError('category_mismatch')
                             notice['url'] = validate_portal_url(notice['url'], self.home / 'private')
-                            outcome = self.processing.save_notice(notice, run_id, state['campaign_kind']) if self.processing else self.save_notice_with_assets(notice, run_id)
+                            outcome = self.processing.save_notice(notice, run_id, state['campaign_kind'], media_budget=media_budget) if self.processing else self.save_notice_with_assets(notice, run_id, media_budget=media_budget)
                             journal.resolve(pending_category,notice.get('entry_title_sha256'))
                             state['run'][outcome] += 1
                             state['totals'][outcome] += 1
@@ -1229,6 +1246,8 @@ class PersonalService:
             matched_notices = [notice for notice in result.get('notices', [])
                                if notice.get('in_scope', True) and matches_local_scope(notice, keywords)]
             summary['matched_count'] = len(matched_notices)
+            from documents.asset_policy import MAX_MEDIA_BYTES_PER_RUN
+            media_budget = {'remaining_bytes': MAX_MEDIA_BYTES_PER_RUN}
             for notice in matched_notices:
                 if cancel.is_set():
                     break
@@ -1237,7 +1256,7 @@ class PersonalService:
                     summary['read_failures'] += 1
                     continue
                 try:
-                    outcome = self.save_notice_with_assets(notice, run_id)
+                    outcome = self.save_notice_with_assets(notice, run_id, media_budget=media_budget)
                     summary[outcome] += 1
                     changed |= outcome in {'added', 'updated'}
                     document_id = self._document_id(notice['url'])

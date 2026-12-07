@@ -1,4 +1,4 @@
-"""Short PostgreSQL transactions; no network request is held in a transaction."""
+﻿"""Short PostgreSQL transactions; no network request is held in a transaction."""
 from contextlib import contextmanager
 from hashlib import sha256
 import json,time
@@ -15,9 +15,18 @@ from persistence.postgres_store import configuration
 from agent.rag_steps import current_step
 
 STATE_VERSION=1
-MAX_THREADS=150
+MAX_THREADS=500
 MAX_REQUESTS_PER_THREAD=32
 MAX_EVENTS_PER_REQUEST=96
+
+
+def request_duration(target):
+    """Cloud intent, retrieval, generation and review share one bounded window."""
+    from security.data_domains import policy
+    if (policy(target) or {}).get('data_domain') != 'internal_personal':
+        return 110
+    from security.cloud_scope import configuration as cloud_policy
+    return 600 if cloud_policy(target) else 300
 CHECKPOINT_TABLES={'checkpoints','checkpoint_blobs','checkpoint_writes','checkpoint_migrations'}
 
 class StepUncertain(ModelError):
@@ -102,8 +111,7 @@ class Store:
             result.append(turn)
         return result
     def started(self,request_id):
-        from security.data_domains import policy
-        duration = 300 if (policy(self.target) or {}).get('data_domain') == 'internal_personal' else 110
+        duration = request_duration(self.target)
         with connect(self.target) as c:
             row=c.execute("UPDATE p2_requests SET status='running',deadline=COALESCE(deadline,%s) WHERE request_id=%s RETURNING deadline",(time.time()+duration,request_id)).fetchone()
         return row['deadline']
@@ -142,7 +150,7 @@ class Store:
         rows += local_counts(self.target,request_id)
         return {name:sum(r['n'] for r in rows if r['provider']==name) for name in ['model','embedding','firecrawl_search','firecrawl_read']} | {
             'planning':sum(r['n'] for r in rows if r['provider']=='model' and r['step_key'].startswith('plan:')),
-            'formatting':sum(r['n'] for r in rows if r['provider']=='model' and r['step_key']=='format')}
+            'formatting':sum(r['n'] for r in rows if r['provider']=='model' and r['step_key'] in {'format','answer'})}
     def done_step(self,request_id,key):
         with connect(self.target) as c:
             row=c.execute('SELECT status FROM p2_steps WHERE request_id=%s AND step_key=%s',(request_id,key)).fetchone()

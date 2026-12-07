@@ -13,7 +13,7 @@ from persistence.storage import get_document
 
 MAX_TOOL_ROUNDS, MAX_TOOL_CALLS, MAX_SEARCHES_PER_ANSWER, MAX_WEB_PAGES_PER_ANSWER, MAX_TOOL_TEXT = 5, 6, 1, 3, 4000
 TOOLS = [
- {"type":"function","function":{"name":"local_search","description":"Search uploaded local TXT, Markdown and text-PDF evidence. Use this first for factual questions.","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":500}},"required":["query"],"additionalProperties":False}}},
+ {"type":"function","function":{"name":"local_search","description":"Search uploaded local TXT, Markdown and text-PDF evidence. Use this first for factual questions.","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":1000}},"required":["query"],"additionalProperties":False}}},
  {"type":"function","function":{"name":"web_search","description":"Search public pages on the official Beijing University of Technology site, returning at most 5 candidates. Use it when local evidence is insufficient or the user asks for current official information. Results are only for screening; cite a page only after read_url.","parameters":{"type":"object","properties":{"query":{"type":"string","maxLength":300}},"required":["query"],"additionalProperties":False}}},
  {"type":"function","function":{"name":"read_url","description":"Read a specific official bjut.edu.cn page, including a user-provided URL or official-site search result. Cite only after reading the body.","parameters":{"type":"object","properties":{"url":{"type":"string","maxLength":2048}},"required":["url"],"additionalProperties":False}}},
 ]
@@ -115,17 +115,46 @@ def _strip_inline_citation_markers(text):
  text=re.sub(r'(?<!\d)\[\d{1,2}\](?=$|[\s，。；：、!?！？:;.)）])','',text)
  return re.sub(r'\s+([，。；：、!?！？:;.)）])',r'\1',text).strip()
 
+def _model_output_limit(key=None):
+ from agent.rag_steps import current_step
+ if key is None:key=(current_step.get() or {}).get('key','')
+ if key=='semantic_review':return 8192
+ if key in {'answer','answer_correct','candidate_correct'}:return 4096
+ if key in {'intent','knowledge_answer'}:return 2048
+ return 900
+
+def _record_model_response(reservation,finish_reason,usage,response_bytes,output_limit):
+ """Persist response metadata only: never prompts, answers or credentials."""
+ from agent.rag_steps import current_step
+ from core.paths import runtime_root
+ from datetime import datetime,timezone
+ step=current_step.get() or {}
+ row={'time':datetime.now(timezone.utc).isoformat(),'ledger_id':reservation,
+      'request_id':step.get('request_id'),'step_key':step.get('key'),
+      'finish_reason':finish_reason if finish_reason in {'stop','tool_calls','length','content_filter'} else 'unknown',
+      'max_output_tokens':output_limit,'response_bytes':response_bytes,
+      'usage':{k:v for k,v in usage.items() if k in {'prompt_tokens','completion_tokens','total_tokens'}
+               and type(v) is int and v>=0}}
+ try:
+  file=runtime_root()/'runtime/cloud-model-responses.jsonl'
+  file.parent.mkdir(parents=True,exist_ok=True)
+  with file.open('a',encoding='utf-8') as stream:stream.write(json.dumps(row)+'\n')
+ except (OSError,RuntimeError):
+  # A diagnostics write must not discard a paid, otherwise valid answer.
+  pass
+
 def _model_call(settings,budget,messages,tool_choice='auto',*,json_mode=False,tools_enabled=True,tool_definitions=None):
  from security.data_domains import require_egress
  require_egress('model',getattr(budget,'path',None))
  from agent.rag_steps import timeout_seconds, read_limited
  if os.environ.get('BJUT_PROVIDER_CALLS_ALLOWED','true').lower()!='true': raise ModelError('model_calls_disabled')
- body={'model':settings.model,'messages':messages,'parallel_tool_calls':False,'stream':False,'enable_thinking':False,'enable_search':False,'temperature':0.15,'max_tokens':900}
+ output_limit=_model_output_limit()
+ body={'model':settings.model,'messages':messages,'parallel_tool_calls':False,'stream':False,'enable_thinking':False,'enable_search':False,'temperature':0.15,'max_tokens':output_limit}
  if tools_enabled: body.update(tools=TOOLS if tool_definitions is None else tool_definitions,tool_choice=tool_choice)
  if json_mode: body['response_format']={'type':'json_object'}
  payload=json.dumps(body,ensure_ascii=False,separators=(',',':')).encode()
  if len(payload)>60000: raise ModelError('rag_context_limit')
- try: reservation=budget.reserve('model','function_call',payload_bytes=len(payload),max_output_tokens=900,model=settings.model)
+ try: reservation=budget.reserve('model','function_call',payload_bytes=len(payload),max_output_tokens=output_limit,model=settings.model)
  except BudgetError as e: raise ModelError(e.code) from None
  try:
   from security.cloud_scope import configuration
@@ -140,17 +169,31 @@ def _model_call(settings,budget,messages,tool_choice='auto',*,json_mode=False,to
      if failure_class == 'AllocationQuota.FreeTierOnly':raise ModelError('model_free_tier_exhausted')
      raise ModelError({401:'model_auth_failed',403:'model_access_denied',429:'model_rate_limited'}.get(res.status_code,'model_unavailable'))
     raw=read_limited(res,160000,'invalid_citations')
-  data=json.loads(raw); choice=data['choices'][0]; msg=choice['message']
-  if choice['finish_reason'] not in {'stop','tool_calls'} or not isinstance(msg,dict): raise ModelError('invalid_citations')
+  try:data=json.loads(raw)
+  except (ValueError,TypeError):
+   _record_model_response(reservation,None,{},len(raw),output_limit)
+   raise ModelError('model_response_invalid') from None
+  if not isinstance(data,dict):
+   _record_model_response(reservation,None,{},len(raw),output_limit)
+   raise ModelError('model_response_invalid')
   usage=data.get('usage') if isinstance(data.get('usage'),dict) else {}
+  choices=data.get('choices')
+  choice=choices[0] if isinstance(choices,list) and choices and isinstance(choices[0],dict) else {}
+  finish=choice.get('finish_reason');msg=choice.get('message')
+  _record_model_response(reservation,finish,usage,len(raw),output_limit)
+  # Even a truncated answer can have an exact provider usage receipt. Preserve
+  # that bill instead of turning it into an unknown charge.
   inp=usage.get('prompt_tokens') if type(usage.get('prompt_tokens')) is int else None
   out=usage.get('completion_tokens') if type(usage.get('completion_tokens')) is int else 0
-  budget.settle(reservation,input_tokens=inp,output_tokens=out)
-  return msg,choice['finish_reason'],{k:v for k,v in usage.items() if k in {'prompt_tokens','completion_tokens','total_tokens'} and type(v) is int}
+  if isinstance(msg,dict) or (inp is not None and type(usage.get('completion_tokens')) is int):
+   budget.settle(reservation,input_tokens=inp,output_tokens=out)
+  if finish=='length':raise ModelError('model_output_truncated')
+  if finish not in {'stop','tool_calls'} or not isinstance(msg,dict):raise ModelError('model_response_invalid')
+  return msg,finish,{k:v for k,v in usage.items() if k in {'prompt_tokens','completion_tokens','total_tokens'} and type(v) is int}
  except ModelError: budget.uncertain(reservation); raise
  except httpx.TimeoutException: budget.uncertain(reservation); raise ModelError('model_timeout') from None
  except httpx.HTTPError: budget.uncertain(reservation); raise ModelError('model_unavailable') from None
- except (ValueError,KeyError,IndexError,TypeError): budget.uncertain(reservation); raise ModelError('invalid_citations') from None
+ except (ValueError,KeyError,IndexError,TypeError): budget.uncertain(reservation); raise ModelError('model_response_invalid') from None
 
 def _firecrawl(budget,kind,body,credits):
  from security.data_domains import require_egress
@@ -256,6 +299,67 @@ def _result_title(item):
  return _clean_title(meta.get('title') or item.get('title'))
 
 
+def _search_payload_items(data):
+ raw=data.get('data') if isinstance(data,dict) else None
+ if isinstance(raw,list): return raw,False
+ if isinstance(raw,dict):
+  for key in ('web','results'):
+   if key in raw:
+    return (raw[key],False) if isinstance(raw[key],list) else ([],True)
+ return [],True
+
+
+def _filter_search_results(data,query,requested_year,latest_local_year):
+ results,top_level_invalid=_search_payload_items(data)
+ diagnostics={'provider_count':len(results),'parsed_count':0,'accepted_count':0,
+  'expanded_link_count':0,'invalid_item_count':0,'domain_filtered_count':0,
+  'year_filtered_count':0,'duplicate_filtered_count':0,'failure_reason':None}
+ filtered=[];seen_urls=set()
+ def year_rejected(year):
+  return year is not None and (requested_year is not None and year!=requested_year
+   or requested_year is None and latest_local_year is not None and year<latest_local_year)
+ def accept(title,url,snippet,year):
+  if url in seen_urls:
+   diagnostics['duplicate_filtered_count']+=1;return
+  if year_rejected(year):
+   diagnostics['year_filtered_count']+=1;return
+  seen_urls.add(url);filtered.append({'title':title,'url':url,'snippet':snippet,'admission_year':year})
+ for item in results:
+  if not isinstance(item,dict):
+   diagnostics['invalid_item_count']+=1;continue
+  url=item.get('url') or item.get('link')
+  if not isinstance(url,str) or not url.strip():
+   diagnostics['invalid_item_count']+=1;continue
+  diagnostics['parsed_count']+=1
+  if not _official_url(url):
+   diagnostics['domain_filtered_count']+=1;continue
+  title=_result_title(item);snippet=str(item.get('description') or item.get('snippet') or '')[:500]
+  accept(title,url,snippet,_page_year(title))
+  for link_title,target in re.findall(r'\[([^\]]{1,300})\]\((https?://[^)\s]+|/[^)\s]+)\)',snippet):
+   diagnostics['expanded_link_count']+=1
+   link_url=urljoin(url,target)
+   if not _official_url(link_url):
+    diagnostics['domain_filtered_count']+=1;continue
+   clean=_clean_title(link_title);accept(clean,link_url,'北工大官网搜索结果中实际返回的链接。',_page_year(clean))
+ query_topics=[phrase for phrase in ('硕士研究生招生章程','招生章程','招生简章','招生专业目录','报考条件','报名时间','缴费时间','复试办法','录取办法') if phrase in query]
+ filtered.sort(key=lambda item:(0 if requested_year is not None and str(requested_year) in item['title'] else 1,0 if any(topic in item['title'] for topic in query_topics) else 1))
+ diagnostics['accepted_count']=len(filtered)
+ if top_level_invalid:
+  diagnostics['failure_reason']='response_parse_failed'
+ elif not results:
+  diagnostics['failure_reason']='provider_no_result'
+ elif not filtered:
+  if diagnostics['parsed_count']==0 and diagnostics['invalid_item_count']:
+   diagnostics['failure_reason']='response_parse_failed'
+  elif diagnostics['domain_filtered_count'] and not diagnostics['year_filtered_count']:
+   diagnostics['failure_reason']='domain_filtered'
+  elif diagnostics['year_filtered_count'] and not diagnostics['domain_filtered_count']:
+   diagnostics['failure_reason']='year_filtered'
+  else:
+   diagnostics['failure_reason']='no_accepted_candidate'
+ return filtered,diagnostics
+
+
 def execute_tool(state,db_path,budget,name,args):
  query=state['query']
  local=state['local']
@@ -274,7 +378,7 @@ def execute_tool(state,db_path,budget,name,args):
  reads=state['reads']
  if name=='local_search':
   requested_pdf_page=_requested_pdf_page(query)
-  primary=(query if requested_pdf_page is not None else str(args.get('query') or query))[:500]
+  primary=(query if requested_pdf_page is not None else str(args.get('query') or query))[:1000]
   subqueries=[primary]+_local_subqueries(query)
   found={'status':'no_results','retrieval_mode':None,'embedding_status':None,'hits':[]}
   for query_index,local_query in enumerate(subqueries):
@@ -319,29 +423,17 @@ def execute_tool(state,db_path,budget,name,args):
     if e.code not in {'rag_budget_exhausted','web_budget_exhausted','web_scope_denied','web_disabled'}: raise
     data=None; credits=0; web_notice=_web_notice(e.code); output={'status':'denied','message':web_notice}; force_finalize=True
    if data is not None:
-    results=data.get('data',[]); results=(results.get('web') or results.get('results') or []) if isinstance(results,dict) else results
-    filtered=[]; seen_urls=set()
-    for item in results if isinstance(results,list) else []:
-     if not isinstance(item,dict): continue
-     url=item.get('url') or item.get('link')
-     if not _official_url(url): continue
-     title=_result_title(item); snippet=str(item.get('description') or item.get('snippet') or '')[:500]
-     page_year=_page_year(title)
-     if url not in seen_urls and not (page_year is not None and (requested_year is not None and page_year!=requested_year or requested_year is None and latest_local_year is not None and page_year<latest_local_year)):
-      seen_urls.add(url); filtered.append({'title':title,'url':url,'snippet':snippet,'admission_year':page_year})
-     for link_title,link_url in _official_markdown_links(snippet,url):
-      link_year=_page_year(link_title)
-      if link_url in seen_urls or link_year is not None and (requested_year is not None and link_year!=requested_year or requested_year is None and latest_local_year is not None and link_year<latest_local_year): continue
-      seen_urls.add(link_url); filtered.append({'title':_clean_title(link_title),'url':link_url,'snippet':'北工大官网搜索结果中实际返回的链接。','admission_year':link_year})
-    query_topics=[phrase for phrase in ('硕士研究生招生章程','招生章程','招生简章','招生专业目录','报考条件','报名时间','缴费时间','复试办法','录取办法') if phrase in query]
-    filtered.sort(key=lambda item:(0 if requested_year is not None and str(requested_year) in item['title'] else 1,0 if any(topic in item['title'] for topic in query_topics) else 1))
+    filtered,diagnostics=_filter_search_results(data,query,requested_year,latest_local_year)
     for item in filtered:
      item['url_key']='U:'+item['url']
      item['already_read']=item['url'] in read_cache
     merged=dict(url_map); merged.update({'U:'+item['url']:item['url'] for item in filtered}); url_map=merged
     trace=state.setdefault('web_trace',{'queries':[],'pages':[]})
     trace['queries'].append({'query':candidate,'results':[{'title':i['title'],'url':i['url'],'year':i.get('admission_year')} for i in filtered[:5]]})
-    output={'status':'ok' if filtered else 'no_results','credits_used':credits,'results':filtered,
+    status=('ok' if filtered else 'invalid_response'
+            if diagnostics['failure_reason']=='response_parse_failed' else 'no_results')
+    output={'status':status,'credits_used':credits,'results':filtered,
+            'search_diagnostics':diagnostics,
             'searches_used':searches,'searches_remaining':max(0,limits['searches_per_request']-searches)}
     if not filtered:
      output['message']='未在官网检索到可核对的公开页面；如仍有缺口可用不同措辞再查一次。'
@@ -402,6 +494,35 @@ def execute_tool(state,db_path,budget,name,args):
  else: output={'status':'error','message':'工具不可用。'}
  return {key:value for key,value in locals().items() if key in ['query', 'local', 'external', 'url_map', 'read_cache', 'searched_local_queries', 'latest_local_year', 'force_finalize', 'web_notice', 'explicit_web', 'query_urls', 'provided_urls', 'requested_year', 'searches', 'reads', 'web_trace', 'web_items', 'output']}
 
+def refresh_web_evidence(state):
+ """Re-select saved pages for the user's full question, without network calls."""
+ from agent import web_passage
+ query = state['query']
+ queries = [state.get('original_query') or query, query]
+ asked = {}
+ for value in queries:
+  for item in web_passage.items_for(value): asked.setdefault(item['key'],item)
+ if len(asked)>1: asked.pop('问题',None)
+ items = list(asked.values())
+ state['web_items'] = items
+ for _,source in (state.get('external') or {}).values():
+  body=source.get('_body')
+  if not isinstance(body,str) or sha256(body.encode()).hexdigest()!=source.get('_sha256'):
+   raise ModelError('sources_changed')
+  text=re.sub(r'\n{3,}','\n\n',body).strip()
+  if source.get('_text') not in (None,'',text):raise ModelError('sources_changed')
+  source['_text']=text
+  passage=web_passage.select(text,query,items=items)
+  if not web_passage.verify(text,passage['text'],passage['spans']): continue
+  source['excerpt']=passage['text']; source['_spans']=passage['spans']
+  reading=dict(source.get('_reading') or {})
+  reading.update(mode=passage['mode'],complete=passage['complete'],sections=passage['sections'],
+                 characters=len(passage['text']),truncated=passage['truncated'],
+                 items=[{'key':x['key'],'covered':x['covered'],'spans':x['spans']} for x in passage['items']])
+  source['_reading']=reading
+ return items
+
+
 def prepare_evidence(state,db_path):
  query=state['query']
  local=state['local']
@@ -426,25 +547,7 @@ def prepare_evidence(state,db_path):
  if fail: raise ModelError(fail)
  external_only=bool(explicit_web and external)
  from agent import web_passage
- asked=state.get('web_items') or web_passage.items_for(query)
- if external:
-  # Re-select from the bodies already stored instead of fetching them again:
-  # a second asked fact may sit in a section the first pass did not keep.
-  for source in (value[1] for value in external.values()):
-   text=source.get('_text') or ''
-   if not text: continue
-   before={item.get('key') for item in (source.get('_reading') or {}).get('items') or [] if item.get('covered')}
-   if all(item['key'] in before for item in asked): continue
-   passage=web_passage.select(text,query,items=asked)
-   covered={item['key'] for item in passage['items'] if item['covered']}
-   if not covered - before: continue
-   if not web_passage.verify(text,passage['text'],passage['spans']): continue
-   source['excerpt']=passage['text']; source['_spans']=passage['spans']
-   reading=dict(source.get('_reading') or {})
-   reading.update({'mode':passage['mode'],'complete':passage['complete'],'sections':passage['sections'],
-                   'characters':len(passage['text']),'truncated':passage['truncated'],
-                   'items':[{'key':item['key'],'covered':item['covered'],'spans':item['spans']} for item in passage['items']]})
-   source['_reading']=reading
+ asked=refresh_web_evidence(state) if external else web_passage.items_for(query)
  evidence=[]
  if not external_only:
   for code,hit in local.values(): evidence.append({'key':code,'title':hit['title'],'source_kind':hit.get('source_kind'),'published_at':hit.get('published_at'),'admission_year':hit.get('admission_year'),'url':hit.get('url'),'locator':hit['locator'],'page_number':hit.get('page_number'),'excerpt':hit['excerpt'][:600],'context':hit.get('context','')[:350]})
@@ -544,8 +647,10 @@ def _message(code):
   'rag_state_limit':'本地持久会话已达保留上限，请联系维护者归档后再试。',
   'model_calls_disabled':'当前验证环境禁止真实模型与网页请求。',
  }
+ if code=='model_output_truncated':return '模型输出未完成，本次未展示不完整的结果。'
+ if code=='model_response_invalid':return '模型服务返回结果不完整或格式异常，本次未展示生成答案。'
  if code in messages:return messages[code]
- return {'model_unavailable':'模型服务暂不可用，请检查服务商配置、账号额度或网络。','model_timeout':'模型响应超时；本次调用已写入累计记录，请稍后重试。','rag_budget_exhausted':'本地调用上限已触发，请检查演示服务配置。','rag_budget_unavailable':'调用记录暂不可用，本次没有继续请求外部服务；请重启演示服务后重试。','firecrawl_unavailable':'官网内容暂时读取失败，未显示未经核对的网页内容；可稍后重试。','firecrawl_timeout':'官网响应超时；本次未读取到正文，可稍后重试。','firecrawl_not_configured':'联网查询尚未配置完成；本次只用现有资料回答。','firecrawl_invalid_response':'官网返回内容无法核对，未作为回答依据。','firecrawl_no_page_read':'未成功读取可核对的官网正文；不把搜索摘要当作回答依据。','firecrawl_response_limit':'官网页面内容过大，未能完整读取。','official_url_required':'仅能读取HTTPS北工大官网网址；未使用其他网页或本地资料代答。','invalid_citations':'回答或引用校验未通过，未显示生成内容。','local_index_unavailable':'本地索引暂不可用，请检查索引状态。','sources_changed':'回答期间资料发生变化，回答和引用已作废。','rag_context_limit':'上下文超过单次请求限制，请缩短问题或承接内容。'}.get(code,'问答暂不可用，请检查服务状态后重试。')
+ return {'model_unavailable':'模型服务暂不可用，请检查服务商配置、账号额度或网络。','model_timeout':'模型响应超时；本次调用已写入累计记录，请稍后重试。','rag_budget_exhausted':'本地调用上限已触发，请检查演示服务配置。','rag_budget_unavailable':'调用记录暂不可用，本次没有继续请求外部服务；请重启演示服务后重试。','firecrawl_unavailable':'官网内容暂时读取失败，未显示未经核对的网页内容；可稍后重试。','firecrawl_timeout':'官网响应超时；本次未读取到正文，可稍后重试。','firecrawl_not_configured':'联网查询尚未配置完成；本次只用现有资料回答。','firecrawl_invalid_response':'官网返回内容无法核对，未作为回答依据。','firecrawl_no_page_read':'未成功读取可核对的官网正文；不把搜索摘要当作回答依据。','firecrawl_response_limit':'官网页面内容过大，未能完整读取。','official_url_required':'仅能读取HTTPS北工大官网网址；未使用其他网页或本地资料代答。','invalid_citations':'回答或引用校验未通过，未显示生成内容。','answer_format_invalid':'回答结构不符合约定，本次未显示生成内容，请重试。','answer_missing_citation':'回答缺少可核实引用，未显示无法核实的内容。','answer_unknown_citation':'回答引用了不存在的证据编号，未显示无法核实的内容。','answer_evidence_unverified':'回答依据的原文定位已失效，本次未显示生成内容。','local_index_unavailable':'本地索引暂不可用，请检查索引状态。','sources_changed':'回答期间资料发生变化，回答和引用已作废。','rag_context_limit':'上下文超过单次请求限制，请缩短问题或承接内容。'}.get(code,'问答暂不可用，请检查服务状态后重试。')
 
 def _parse_json(value):
  if not isinstance(value,str): raise ValueError()

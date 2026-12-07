@@ -15,7 +15,7 @@ from integrations.llm_client import ModelError
 from persistence.postgres_store import engine_for, is_postgres
 
 current_target = ContextVar('bjut_data_space_target', default=None)
-KINDS = {'model', 'embedding_document', 'embedding_query', 'firecrawl_search',
+KINDS = {'model', 'ocr', 'embedding_document', 'embedding_query', 'firecrawl_search',
          'firecrawl_read', 'web_http', 'trace'}
 MESSAGE = '模拟内网，未连接学校内网。未配置获准模型，生成已阻止；问题、资料、历史和追踪禁止外发。'
 
@@ -93,7 +93,8 @@ def require_egress(kind, target=None, *, url=None):
         from security.cloud_embedding import permits as permits_embedding
         from security.web_scope import permits as permits_web
         web = kind in {'firecrawl_search', 'firecrawl_read'} and permits_web(target)
-        if (kind == 'model' and permits(target)) or permits_embedding(target, kind):
+        from integrations.cloud_ocr import permits as permits_ocr
+        if (kind == 'model' and permits(target)) or permits_embedding(target, kind) or (kind == 'ocr' and permits_ocr(target)):
             pass  # Target- and payload-bound model capability; all other exits stay closed.
         elif web:
             pass  # Separate public-web capability: a model grant never funds a search.

@@ -1,7 +1,9 @@
 """SQLite content-addressed vectors. No chunk-ID-only lookup, no network in read transactions."""
 from contextlib import closing
+from contextlib import nullcontext
 from hashlib import sha256
 import json
+import re
 from threading import RLock
 
 import numpy as np
@@ -46,7 +48,12 @@ def chunk_key(row):
 
 
 def chunk_text(row, document):
-    return document['title']+'\n'+row['locator']+'\n'+row['context']+'\n'+row['body']
+    text = document['title']+'\n'+row['locator']+'\n'+row['context']+'\n'+row['body']
+    # Public lecture OCR may contain a meeting access code. Keep originals local,
+    # omit the complete credential line from the embedding input only.
+    if re.search(r'(?i)\bID\s*[:：]\s*\d[\d\s-]{5,}', text):
+        text = re.sub(r'(?im)password\s*[:：=][^\r\n]*', '会议口令已省略', text)
+    return text
 
 
 def read_vector(c, namespace, kind, key, dimensions):
@@ -83,34 +90,63 @@ def sync_index(db_path, rows, documents, source_checksum, client=None, *, max_ba
     namespace=settings.namespace()
     init_schema(db_path)
     with LOCK:
+        from retrieval.cloud_input_cache import InputCache
+        inputs = InputCache(db_path) if cloud and cloud.get('embedding') else None
+        reused_inputs = 0
         try:
             with closing(connect(db_path)) as c,c:
                 c.execute('''INSERT INTO embedding_index_state VALUES(?,?,?,NULL) ON CONFLICT(namespace)
                     DO UPDATE SET status=excluded.status,source_checksum=excluded.source_checksum,error=NULL''',(namespace,'building',source_checksum))
             from security.rag_consent import document_allowed
-            allowed={ident:(not (cloud and cloud.get('embedding')) or str(ident) in cloud['documents'])
-                     and document_allowed(db_path,document) for ident,document in documents.items()}
+            from security.cloud_scope import allowed_document_ids
+            cloud_ids=allowed_document_ids(db_path,documents,cfg=cloud) if cloud and cloud.get('embedding') else None
+            # The bulk cloud scope already validates enabled documents and child
+            # versions. Do not repeat policy/DB/original checks per document.
+            allowed={ident:(ident in cloud_ids if cloud_ids is not None else document_allowed(db_path,document))
+                     for ident,document in documents.items()}
             eligible_rows=[row for row in rows if allowed[row['document_id']]]
             missing=[]
             with closing(connect(db_path)) as c:
                 for row in eligible_rows:
                     key=chunk_key(row)
+                    text=chunk_text(row,documents[row['document_id']])
                     try:cached=read_vector(c,namespace,'document',key,settings.dimensions)
                     except EmbeddingError:cached=None
-                    if cached is None:missing.append((key,chunk_text(row,documents[row['document_id']])))
+                    if cached is None and inputs is not None:
+                        cached=inputs.get(namespace,text,settings.dimensions)
+                        if cached is not None:
+                            with closing(connect(db_path)) as binding,binding:store_vector(binding,namespace,'document',key,cached)
+                            reused_inputs+=1
+                    if cached is None:missing.append((key,text))
+                    elif inputs is not None:inputs.put(namespace,text,cached,settings.dimensions)
+            if inputs is not None:inputs.commit()
+            binding_keys = {}
+            for key, text in missing:binding_keys.setdefault(text, []).append(key)
+            if inputs is not None:missing = [(keys[0], text) for text, keys in binding_keys.items()]
             calls,total=0,0
             pending=missing if max_batches is None else missing[:max_batches*10]
-            for start in range(0,len(pending),10):
-                batch=pending[start:start+10]
-                reply=client.embed([text for _,text in batch],text_type='document')
-                if len(reply.vectors)!=len(batch):raise EmbeddingError('embedding_invalid_response')
-                vectors=[unit_vector(v.tolist() if isinstance(v,np.ndarray) else v,settings.dimensions) for v in reply.vectors]
-                with closing(connect(db_path)) as c,c:
-                    for (key,_),vector in zip(batch,vectors):store_vector(c,namespace,'document',key,vector)
-                calls+=1;total+=reply.usage.get('total_tokens',0)
+            pending_bindings = sum(len(binding_keys[text]) for _, text in pending) if inputs is not None else len(pending)
+            remaining_bindings = sum(map(len, binding_keys.values())) - pending_bindings
+            from security.cloud_embedding import document_build_scope
+            build_scope = document_build_scope(db_path, source_checksum, settings) if pending and cloud and cloud.get('embedding') else nullcontext()
+            with build_scope:
+                for start in range(0,len(pending),10):
+                    batch=pending[start:start+10]
+                    reply=client.embed([text for _,text in batch],text_type='document')
+                    if len(reply.vectors)!=len(batch):raise EmbeddingError('embedding_invalid_response')
+                    vectors=[unit_vector(v.tolist() if isinstance(v,np.ndarray) else v,settings.dimensions) for v in reply.vectors]
+                    if inputs is not None:
+                        for (_,text),vector in zip(batch,vectors):inputs.put(namespace,text,vector,settings.dimensions)
+                        inputs.commit()  # Retain known paid results even if publishing a version binding fails.
+                    with closing(connect(db_path)) as c,c:
+                        for (key,text),vector in zip(batch,vectors):
+                            for binding in (binding_keys[text] if inputs is not None else [key]):
+                                store_vector(c,namespace,'document',binding,vector)
+                    calls+=1;total+=reply.usage.get('total_tokens',0)
             if len(pending)<len(missing):
                 return {'status':'building','requests':calls,'total_tokens':total,
-                        'embedded_chunks':len(pending),'remaining_chunks':len(missing)-len(pending),
+                        'embedded_chunks':pending_bindings,'remaining_chunks':remaining_bindings,
+                        'reused_input_vectors':reused_inputs,
                         'skipped_unapproved_chunks':len(rows)-len(eligible_rows)}
             # A concurrent import/rebuild must never bless a different snapshot.
             with closing(connect(db_path)) as c,c:
@@ -118,13 +154,16 @@ def sync_index(db_path, rows, documents, source_checksum, client=None, *, max_ba
                 if not state or state['status']!='ready' or state['checksum']!=source_checksum:
                     raise EmbeddingError('embedding_source_changed')
                 c.execute('UPDATE embedding_index_state SET status=?,error=NULL WHERE namespace=? AND source_checksum=?',('ready',namespace,source_checksum))
-            return {'status':'ready','requests':calls,'total_tokens':total,'embedded_chunks':len(missing),
+            return {'status':'ready','requests':calls,'total_tokens':total,'embedded_chunks':pending_bindings,
+                    'reused_input_vectors':reused_inputs,
                     'skipped_unapproved_chunks':len(rows)-len(eligible_rows)}
         except (EmbeddingError,OSError,ValueError) as error:
             code=error.code if isinstance(error,EmbeddingError) else 'embedding_unavailable'
             with closing(connect(db_path)) as c,c:
                 c.execute('UPDATE embedding_index_state SET status=?,error=? WHERE namespace=?',('failed',code,namespace))
             raise EmbeddingError(code) from None
+        finally:
+            if inputs is not None:inputs.close()
 
 
 def semantic_scores(query, db_path, rows, source_checksum, client=None):
@@ -138,7 +177,7 @@ def semantic_scores(query, db_path, rows, source_checksum, client=None):
     namespace=settings.namespace()
     init_schema(db_path)
     # Require both complete state and every exact binding; invalid source checks happen upstream first.
-    if cloud and cloud.get('version')==2:
+    if cloud and cloud.get('version') in (2,3):
         from security.cloud_embedding import validate_payload
         validate_payload(db_path,[query],'query',settings)
     with closing(connect(db_path)) as c:
@@ -147,17 +186,21 @@ def semantic_scores(query, db_path, rows, source_checksum, client=None):
             raise EmbeddingError('embedding_index_unavailable')
     # Resolve eligibility from the already verified enabled-document snapshot.
     from security.rag_consent import document_allowed
+    from security.cloud_scope import allowed_document_ids
     with closing(connect(db_path)) as c:
         documents={r['id']:dict(r) for r in c.execute('SELECT * FROM documents')}
     eligible_rows=[]
-    allowed={ident:(not (cloud and cloud.get('embedding')) or str(ident) in cloud['documents'])
-             and document_allowed(db_path,document) for ident,document in documents.items()}
+    cloud_ids=allowed_document_ids(db_path,documents,cfg=cloud) if cloud and cloud.get('embedding') else None
+    allowed={ident:(ident in cloud_ids if cloud_ids is not None else document_allowed(db_path,documents[ident]))
+             for ident in documents}
     for row in rows:
         doc=documents.get(row['document_id'])
         if doc is not None and allowed[row['document_id']]: eligible_rows.append(row)
     from persistence.postgres_store import is_postgres
     pg=is_postgres(db_path)
-    if not pg or (cloud and cloud.get('embedding')):
+    # PostgreSQL cosine_scores verifies every current key and the vector/cache
+    # binding in one SQL join. Avoid thousands of redundant JSON-vector reads.
+    if not pg:
         with closing(connect(db_path)) as c:
             vectors=[read_vector(c,namespace,'document',chunk_key(r),settings.dimensions) for r in eligible_rows]
         if any(v is None for v in vectors):raise EmbeddingError('embedding_index_incomplete')

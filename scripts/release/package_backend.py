@@ -16,9 +16,9 @@ def main():
     if a.output:
         output=a.output.resolve();output.mkdir(parents=True,exist_ok=False)
         source=output/'_build-source';source.mkdir()
-        shutil.copytree(ROOT/'backend/src',source/'src',ignore=shutil.ignore_patterns('__pycache__','*.egg-info'))
+        shutil.copytree(ROOT/'backend/src',source/'src',ignore=shutil.ignore_patterns('__pycache__','*.egg-info','*.cache','*.pyc'))
         for name in ['pyproject.toml','requirements.txt']:shutil.copyfile(ROOT/'backend'/name,source/name)
-        subprocess.run([sys.executable,'-m','pip','wheel','--no-deps','--no-build-isolation','--no-index',str(source),'-w',str(output)],check=True)
+        subprocess.run([sys.executable,'-m','pip','wheel','--no-cache-dir','--no-deps','--no-build-isolation','--no-index',str(source),'-w',str(output)],check=True)
         wheels=list(output.glob('*.whl'));assert len(wheels)==1
         with zipfile.ZipFile(wheels[0]) as archive:
             assert not any(n.endswith(('/faqs.py','/faq_management.py','/faq_evidence.py')) for n in archive.namelist())

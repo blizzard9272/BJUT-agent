@@ -47,37 +47,55 @@ def migrate(engine,url,ref):
 def plan(engine,target,descriptor,template,manifest,output):
     if output.exists():raise ValueError('new_policy_output_required')
     p=json.loads(template.read_text('utf-8'));m=json.loads(manifest.read_text('utf-8'))
-    if m['space_id']!=descriptor['space_id'] or not m['documents']:raise ValueError('manifest_space_mismatch')
+    scope=m.get('material_scope','named')
+    if scope not in ('named','library'):raise ValueError('manifest_scope_invalid')
+    if m['space_id']!=descriptor['space_id']:raise ValueError('manifest_space_mismatch')
+    if scope=='named' and not m.get('documents'):raise ValueError('manifest_documents_required')
+    enabled_documents=None
     with engine.connect() as c:
         c.exec_driver_sql('SET TRANSACTION READ ONLY')
         revision=c.exec_driver_sql('SELECT revision FROM p3_space WHERE singleton=1').scalar_one()
         marker=c.exec_driver_sql('SELECT nonce FROM p34_cloud_target WHERE singleton=1').first() if c.exec_driver_sql("SELECT to_regclass('public.p34_cloud_target')").scalar() else None
-        documents={str(r['id']):r['content_fingerprint'] for r in m['documents']}
+        documents={str(r['id']):r['content_fingerprint'] for r in (m.get('documents') or [])}
         for ident,h in documents.items():
             row=c.exec_driver_sql('SELECT content_fingerprint,enabled FROM documents WHERE id=%s',(int(ident),)).first()
             if not row or row[0]!=h or not row[1]:raise ValueError('manifest_version_mismatch')
-    p.update(version=2,deployment='managed_local',target=str(target),space_id=descriptor['space_id'],
+        if scope=='library':
+            # The library scope needs no per-document manifest; only the space
+            # identity is pinned. Record the size so approval can price it.
+            enabled_documents=c.exec_driver_sql('SELECT count(*) FROM documents WHERE enabled=1').scalar_one()
+    p.update(version=3 if scope=='library' else 2,material_scope=scope,deployment='managed_local',target=str(target),
+        space_id=descriptor['space_id'],
         policy_revision=revision,nonce=marker[0] if marker else uuid4().hex,batch_id='CLOUD-DAILY-'+uuid4().hex,
         data_class='explicit_authorized',documents=documents)
     from security.cloud_scope import validate_policy_shape
     validate_policy_shape(p,target,managed=True)
     output.parent.mkdir(parents=True,exist_ok=True);output.write_text(json.dumps(p,ensure_ascii=False,indent=2),encoding='utf-8')
-    return {'approved':False,'policy_file':str(output),'documents':documents,'purposes':p['purposes'],'batch_limits':p['batch_limits'],'max_calls':p['max_calls']}
+    return {'approved':False,'policy_file':str(output),'material_scope':scope,
+            'documents':documents,'scope_documents':enabled_documents,
+            'purposes':p['purposes'],'batch_limits':p['batch_limits'],'max_calls':p['max_calls']}
 
 def issue(engine,target,descriptor,policy_path,ref):
     from security.cloud_embedding import authorization_hash
     p=json.loads(policy_path.read_text('utf-8'))
-    if (p.get('version')!=2 or p.get('deployment')!='managed_local' or Path(p['target']).resolve()!=target
+    version,scope=p.get('version'),p.get('material_scope','named')
+    if (version not in (2,3) or scope not in ('named','library') or (version==2 and scope!='named')
+        or p.get('deployment')!='managed_local' or Path(p['target']).resolve()!=target
         or p['space_id']!=descriptor['space_id']):raise ValueError('managed_policy_identity_required')
+    if scope=='named' and not p.get('documents'):raise ValueError('managed_policy_identity_required')
     # Validate current content before registration/approval. No model or attachment text is printed.
     with engine.begin() as c:
         if c.exec_driver_sql('SELECT version_num FROM cloud_alembic_version').scalar_one()!='cloud_0001':raise ValueError('cloud_migration_required')
-        scope=c.exec_driver_sql('SELECT space_id,revision,external_allowed FROM p3_space WHERE singleton=1 FOR UPDATE').one()
-        if scope[0]!=p['space_id'] or scope[1]!=p['policy_revision'] or scope[2]:raise ValueError('policy_revision_mismatch')
+        scope_row=c.exec_driver_sql('SELECT space_id,revision,external_allowed FROM p3_space WHERE singleton=1 FOR UPDATE').one()
+        if scope_row[0]!=p['space_id'] or scope_row[1]!=p['policy_revision'] or scope_row[2]:raise ValueError('policy_revision_mismatch')
         c.exec_driver_sql('SELECT pg_advisory_xact_lock(6806192027)')
-        for ident,fingerprint in p['documents'].items():
+        # A library batch pins the space, not per-document fingerprints: sources
+        # are version-checked at each read, so no manifest can go stale here.
+        for ident,fingerprint in (p['documents'] if scope=='named' else {}).items():
             row=c.exec_driver_sql('SELECT content_fingerprint,enabled FROM documents WHERE id=%s',(int(ident),)).first()
             if not row or not row[1] or row[0]!=fingerprint:raise ValueError('document_version_mismatch')
+        scope_documents=(c.exec_driver_sql('SELECT count(*) FROM documents WHERE enabled=1').scalar_one()
+                         if scope=='library' else len(p['documents']))
         marker=c.exec_driver_sql('SELECT nonce FROM p34_cloud_target WHERE singleton=1').first()
         if marker and marker[0]!=p['nonce']:raise ValueError('nonce_mismatch')
         if not marker:c.exec_driver_sql('INSERT INTO p34_cloud_target VALUES(1,%s)',(p['nonce'],))
@@ -126,6 +144,7 @@ def main():
             for table in ('p34_cloud_requests','cloud_request_grants','cloud_embedding_attempts','cloud_operator_audit'):
                 c.exec_driver_sql(f'GRANT INSERT ON {table} TO {role}')
             c.exec_driver_sql(f'GRANT UPDATE ON cloud_batch_authorizations TO {role}')
+            c.exec_driver_sql(f'GRANT UPDATE (policy_hash,authorization_epoch) ON cloud_request_grants TO {role}')
             c.exec_driver_sql(f'GRANT USAGE,SELECT ON SEQUENCE cloud_operator_audit_id_seq TO {role}')
         result={'cloud_schema':'cloud_0001','default_approved':False}
     elif a.action=='issue':

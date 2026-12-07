@@ -2,7 +2,7 @@
 import { nextTick, onBeforeUnmount, ref, watch } from 'vue'
 import AppIcon from './AppIcon.vue'
 import ConversationDialog from './ConversationDialog.vue'
-const props = defineProps({ menuOpen: Boolean, materialsOpen: Boolean, portalOpen: Boolean, runtimeNotice: String, runtimeIdentity: String, managed: Boolean, conversations: Object })
+const props = defineProps({ menuOpen: Boolean, materialsOpen: Boolean, portalOpen: Boolean, managed: Boolean, conversations: Object })
 const emit = defineEmits(['update:menuOpen', 'home', 'chat', 'materials', 'portal', 'conversation', 'reload-conversations', 'more-conversations', 'conversation-updated'])
 const menuButton = ref(null), sidebar = ref(null), actionMenu = ref(null), menu = ref(null), editTarget = ref(null)
 const narrow = window.matchMedia('(max-width: 767px)')
@@ -112,7 +112,6 @@ onBeforeUnmount(() => {
       <a href="#materials" class="header-link" :class="{ active: materialsOpen }" :aria-current="materialsOpen ? 'page' : undefined" @click.prevent="navigate('materials')"><AppIcon name="folder" /><span>资料管理</span></a>
       <a href="#portal" class="header-link" :class="{ active: portalOpen }" :aria-current="portalOpen ? 'page' : undefined" @click.prevent="navigate('portal')"><AppIcon name="search" /><span>校园门户</span></a>
     </nav>
-    <span v-if="runtimeNotice" class="runtime-notice" role="note" :title="runtimeIdentity || runtimeNotice" :aria-label="runtimeIdentity ? `运行身份 ${runtimeIdentity}；${runtimeNotice}` : runtimeNotice">{{ runtimeNotice }}</span>
   </header>
   <Teleport to="body">
     <div v-if="menu" id="conversation-action-menu" ref="actionMenu" class="conversation-action-menu" role="menu" aria-label="会话操作" :style="{ left: menu.left + 'px', top: menu.top + 'px' }">
@@ -159,12 +158,11 @@ onBeforeUnmount(() => {
 .header-link { display:flex; gap:8px; align-items:center; justify-content:center; white-space:nowrap; padding:10px 16px; min-height:44px; border-radius:9px; color:var(--muted); text-decoration:none; }
 .header-link:hover { background:var(--soft); color:var(--ink); text-decoration:none; }
 .header-link.active { color:var(--accent); background:var(--selected); font-weight:600; }
-.workspace-topbar .runtime-notice { margin-right:0; }
 .conversation-action-menu { position:fixed; z-index:110; width:164px; padding:6px; background:#fff; border:1px solid var(--border); border-radius:10px; box-shadow:0 8px 28px #14394a24; }
 .conversation-action-menu button { display:block; width:100%; min-height:40px; padding:9px 12px; text-align:left; border:0; border-radius:6px; background:transparent; font:inherit; color:var(--ink); cursor:pointer; }
 .conversation-action-menu button:hover,.conversation-action-menu button:focus-visible { background:var(--soft); }
 .conversation-action-menu .delete-action { color:var(--error); }
-@media(max-width:900px) { .header-link { padding:10px 12px; } .header-link .icon { display:none; } .workspace-topbar .runtime-notice { max-width:140px; } }
+@media(max-width:900px) { .header-link { padding:10px 12px; } .header-link .icon { display:none; } }
 @media(max-width:767px) {
   .conversation-sidebar { display:none; width:min(320px, calc(100vw - 48px)); }
   :global(.mobile-menu-open) .conversation-sidebar { display:flex; }
@@ -172,7 +170,6 @@ onBeforeUnmount(() => {
   .workspace-topbar { gap:8px; padding:0 12px; }
   .header-navigation { flex:1; justify-content:space-between; gap:2px; }
   .header-link { padding:10px 8px; font-size:14px; }
-  .workspace-topbar .runtime-notice { display:none; }
   .history-more { opacity:1; pointer-events:auto; width:44px; height:44px; top:0; right:0; }
   .history-row .side-history { padding-right:48px; }
 }

@@ -27,7 +27,7 @@ function drop(event) {
 async function perform(action, path, options = {}) {
   const current = ++version
   const active = controller = new AbortController()
-  const timeout = setTimeout(() => active.abort('timeout'), 45000)
+  const timeout = setTimeout(() => active.abort('timeout'), ['confirm', 'index'].includes(action) ? 600000 : 45000)
   busy.value = true; stage.value = action; error.value = ''
   try {
     const data = await request(path, { ...options, signal: active.signal })

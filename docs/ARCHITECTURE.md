@@ -1,25 +1,36 @@
-# 当前产品源码与边界
+# 架构与源码地图
 
-```text
-backend/src/main.py       个人产品组合与显式部署配置
-backend/src/agent/        图、检索规划、证据与回答保护
-backend/src/api/          资料/问答/会话/门户/附件接口
-backend/src/persistence/  PG、历史表/回执与版本存储
-backend/src/documents/    文件/PDF/附件协议；只读历史可用性目录
-backend/src/ingestion/    导入、更新/换版、门户增量与恢复
-backend/src/retrieval/    关键词/向量融合与来源校验
-backend/src/parsing/      独立worker适配
-backend/src/core/         路径、版本、进程身份和启动
-backend/src/security/    资料域、外发和原件保护
-frontend/                唯一Vue页面
-services/portal-collector/src/  精确目的地与独立浏览器进程
-services/document-parser/src/  离线格式提取唯一实现
-scripts/{dev,setup,ops,release}/ 工程操作
-configs/                 只提交部署示例，不提交真实配置
-```
+## 请求链路
 
-用户问题→有界会话上下文→本地证据检索/补读→本机模型（隔离自检用替身）→逐条版本/指纹/来源校验→答案与出处持久化。门户仍独立增量水位与断点，正常问答不自动采集；附件保留父通知、原件SHA、版本、页/表格/图片定位及仅原件边界。
+浏览器由 FastAPI 同源提供前端静态文件。问题先绑定会话与请求身份，由 LangGraph 识别意图、决定本地或官网检索，再按证据覆盖生成回答。回答与引用经过当前版本、指纹、原文区间及来源检查后持久化；追问使用有界会话上下文。
 
-FAQ产品实现、默认答案、维护/复核接口和页面已移除，旧URL明确410；历史FAQ及相关表/revision不删除，更新/换版不再写它们。document_status模块仅保留历史状态表兼容及只读资料版本目录，不再提供状态变更服务；原enabled=false仍退出检索/下载/来源，不能通过旧接口恢复。status_revision、内容revision、父子绑定、原件摘要和来源失效保护保留。
+本地检索按片段执行 BM25 与 Dense，等权 RRF 融合后回到父文档补读。索引维护复用相同输入的云向量缓存；缓存不可用时保留明确的降级状态。搜索官网与读取官网独立计量，公开搜索不携带本地全文。
 
-根VERSION发布目标、pyproject固定版本和运行包/前端版本分层校验，未来升版需人工同批更新，不声称自动同步。旧work中PG/模型/Office/原件/登录态为显式外部运行依赖；兼容控制代理待维护窗口退出，不声称零work依赖或已生产切换。范围、自检、缺口和原件见maintenance/功能裁剪与阶段收口交付.md。
+## 模块边界
+
+| 目录 | 职责 |
+| --- | --- |
+| `backend/src/main.py` | 当前产品组合、配置核验、服务生命周期 |
+| `backend/src/agent` | 图编排、问题拆解、证据阅读与答案校验 |
+| `backend/src/api` | 资料、会话、问答、门户与附件 HTTP 接口 |
+| `backend/src/conversations` | 会话意图与有界上下文 |
+| `backend/src/ingestion` | 网页/文件导入、换版、清洗与增量采集 |
+| `backend/src/retrieval` | BM25、云向量、融合与索引状态 |
+| `backend/src/documents` | 附件、媒体、原件与 OCR 调度 |
+| `backend/src/persistence` | PostgreSQL、版本、引用、调用与恢复账本 |
+| `backend/src/security` | 资料域、外发授权、凭据检查与网络边界 |
+| `backend/src/integrations` | 云模型、Embedding、OCR 和采集器适配 |
+| `services/portal-collector` | 独立浏览器进程，登录态只保存在本机 |
+| `services/document-parser` | 独立解释器中的文档提取，OCR 由后端调度 |
+
+## 唯一产品与运行状态
+
+当前产品仅保留 `backend/src`、`frontend` 和上述两个服务。日常端口为 8094，统一入口为 `scripts/project.ps1`。`api/application.py` 是组合应用的共享接口实现，不是另一套独立部署。
+
+运行数据、数据库工具、解析环境、配置、授权、日志和归档统一放在被忽略的 `var` 中。发布快照用于回退，不作为第二套开发源码。旧 P/M 演示、候选 worktree、历史原型及一次性实验退出源码交付。
+
+## 一致性与边界
+
+资料换版使旧片段和引用失效；附件同时绑定原件摘要、父通知和版本。未知调用发送保留 uncertain 状态，不自动重试并伪装为未计费。门户访问和资料云处理分别控制，门户凭据不会作为回答证据外发。
+
+历史 FAQ 数据兼容保留，FAQ 维护及资料启停入口已退出产品。迁移和恢复须显式指定目标；Git 回退不等于数据库回退。

@@ -42,7 +42,7 @@ class Resolution(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     relation: Literal['new', 'followup', 'clarify']
     focus_keys: list[str] = Field(max_length=MAX_ITEMS)
-    query: str = Field(max_length=900)
+    query: str = Field(max_length=1000)
     clarification: str = Field(max_length=240)
     intent: Literal['current','broaden','new_topic','clarify'] | None = None
     topic: str | None = Field(default=None, max_length=120)
@@ -116,9 +116,30 @@ def visible_items(state, target):
     return result
 
 
+def refused(value):
+    """A stored pre-send refusal is an audit record, not a topic or an answer.
+
+    Delegates to the single classifier used by the authorization gate, so the
+    conversation memory, the recovery path and `check_request` cannot disagree.
+    A normal `insufficient` answer, or a turn that may have been sent, is not a
+    refusal and keeps its place as the thread's topic.
+    """
+    try:
+        value = json.loads(value) if isinstance(value, str) else value
+    except ValueError:
+        return False
+    from security.cloud_scope import pre_send_refusal
+    return pre_send_refusal(value)
+
+
 def bootstrap(rows):
     """Adopt only the latest completed turn, without reviving an older topic."""
     for row in rows[:1]:
+        if refused(row.get('result_json')):
+            # The newest turn was refused before any answer existed. Falling back to
+            # an older topic would silently answer about the wrong subject, and using
+            # the refused question would turn an error notice into context.
+            return empty_state()
         result = json.loads(row['result_json']) if row.get('result_json') else {}
         items = source_items(result) if result.get('status') == 'ok' else []
         return {**empty_state(), 'topic_query': row['query'][:240], 'items': items,
@@ -137,6 +158,10 @@ def freeze(c, target, thread_id, request_id, turn_no):
         JOIN p2_requests r USING(request_id) WHERE x.thread_id=%s AND x.turn_no<%s
         AND NOT x.applied AND r.status='done' ORDER BY x.turn_no''', (thread_id, turn_no)).fetchall()
     for item in pending:
+        if refused(item.get('result_json')):
+            # Nothing was answered, so nothing may be applied or re-authorized.
+            c.execute('UPDATE p33_turn_contexts SET applied=true WHERE request_id=%s', (item['request_id'],))
+            continue
         check_request(target, item['request_id'])
         value = json.loads(item['result_json'])
         from agent.rag_graph import validate_sources
@@ -155,8 +180,11 @@ def freeze(c, target, thread_id, request_id, turn_no):
     recent = c.execute('''SELECT r.request_id,r.query,r.result_json,t.turn_no FROM p2_requests r
         JOIN p33_conversation_turns t USING(request_id) JOIN p3_request_spaces s USING(request_id)
         WHERE t.thread_id=%s AND t.turn_no<%s AND r.status='done'
-        AND s.space_id=%s AND s.policy_revision=%s ORDER BY t.turn_no DESC LIMIT 8''',
+        AND s.space_id=%s AND s.policy_revision=%s ORDER BY t.turn_no DESC LIMIT 12''',
                        (thread_id, turn_no, space['space_id'], space['policy_revision'])).fetchall()
+    # A pre-send refusal has no answer and no usable focus; it must not become the
+    # discussion topic or recent context for the next question.
+    recent = [row for row in recent if not refused(row['result_json'])][:8]
     state = json.loads(row['state_json']) if row else bootstrap(recent)
     if state['last_turn'] >= turn_no:
         raise ModelError('conversation_context_order')
@@ -354,7 +382,8 @@ def enforce(query, state, proposal):
     return value
 
 
-def resolve(workflow, graph_state, context):
+def prepare_resolution_input(workflow, graph_state, context):
+    """Prepare the immutable, bounded input shared by legacy and candidate graphs."""
     original = graph_state['query']
     graph_state['original_query'] = original
     payload = bounded_context(context['input'], workflow.target, original)
@@ -362,39 +391,59 @@ def resolve(workflow, graph_state, context):
     cleaned = intent.clean_user_query(original)
     if cleaned != original:
         topic['pending_clarification'] = ''; topic['pending_question'] = ''
+    return {'original': original, 'payload': payload, 'topic': topic, 'cleaned': cleaned}
+
+
+def resolve(workflow, graph_state, context, *, proposal=None, proposal_validated=False,
+            intent_metadata=None, prepared=None):
+    """Validate, persist and apply one interpretation.
+
+    ``proposal`` lets the explicit candidate intent node supply its single model
+    result.  Omitting it preserves the legacy resolver for old graph versions.
+    """
+    prepared = prepared or prepare_resolution_input(workflow, graph_state, context)
+    original = prepared['original']
+    payload = prepared['payload']
+    topic = prepared['topic']
+    cleaned = prepared['cleaned']
     value = context['resolution']
     if value is None:
-        explicit=intent.explicit_subject(original)
-        if explicit and not topic['items']:
-            value={'relation':'new','focus_keys':[],'query':cleaned,'clarification':''}
-        elif not topic['topic_query'] and not topic['items']:
-            required = FOLLOWUP.search(original) or BARE_DETAIL.fullmatch(original) or CONDITION_FOLLOWUP.fullmatch(original)
-            value = clarification(topic) if required else {'relation':'new','focus_keys':[], 'query':original,'clarification':''}
-        elif intent.scope_hint(original, topic):
-            value = enforce(original, topic, {'relation':'followup','focus_keys':[],
-                                            'query':cleaned,'clarification':''})
-        elif (re.findall(r'《([^》]+)》', original)
-              and not re.search(r'比较|对比|相比|之前|刚才|上次|前面|它|这项|那项', original)
-              and not any(title in item['title'] or item['title'] in title
-                          for title in re.findall(r'《([^》]+)》', original) for item in topic['items'])):
-            value = {'relation':'new','focus_keys':[], 'query':original,'clarification':''}
-        elif (ordinal_number(original) is not None or SINGULAR_REFERENCE.search(original)
-              or BARE_DETAIL.fullmatch(original)
-              or (CONDITION_FOLLOWUP.fullmatch(original) and len(topic['focus_keys']) == 1)):
-            # Explicit ordinal/known-focus references are already unambiguous.
-            # Resolve them from server state instead of asking the model to guess.
-            value = enforce(original, topic, {'relation':'followup','focus_keys':[],
-                                            'query':topic['topic_query'], 'clarification':''})
+        if proposal is not None:
+            value = proposal if proposal_validated else enforce(original, topic, proposal)
         else:
-            messages = [{'role':'system','content':RESOLVE_PROMPT},
-                        {'role':'user','content':encode({'question':original,'discussion_state':payload})}]
-            response = workflow.model(graph_state, 'plan:context', messages, 'none', json_mode=False, tools_enabled=False)
-            graph_state['plan_calls'] += 1
-            from agent.rag_agent import _parse_json
-            try:
-                value = enforce(original, topic, _parse_json(response.content))
-            except (ValueError, TypeError, KeyError):
-                value = clarification(topic)
+            explicit=intent.explicit_subject(original)
+            if explicit and not topic['items']:
+                value={'relation':'new','focus_keys':[],'query':cleaned,'clarification':''}
+            elif not topic['topic_query'] and not topic['items']:
+                required = FOLLOWUP.search(original) or BARE_DETAIL.fullmatch(original) or CONDITION_FOLLOWUP.fullmatch(original)
+                value = clarification(topic) if required else {'relation':'new','focus_keys':[], 'query':original,'clarification':''}
+            elif intent.scope_hint(original, topic):
+                value = enforce(original, topic, {'relation':'followup','focus_keys':[],
+                                                'query':cleaned,'clarification':''})
+            elif (re.findall(r'《([^》]+)》', original)
+                  and not re.search(r'比较|对比|相比|之前|刚才|上次|前面|它|这项|那项', original)
+                  and not any(title in item['title'] or item['title'] in title
+                              for title in re.findall(r'《([^》]+)》', original) for item in topic['items'])):
+                value = {'relation':'new','focus_keys':[], 'query':original,'clarification':''}
+            elif (ordinal_number(original) is not None or SINGULAR_REFERENCE.search(original)
+                  or BARE_DETAIL.fullmatch(original)
+                  or (CONDITION_FOLLOWUP.fullmatch(original) and len(topic['focus_keys']) == 1)):
+                # Explicit ordinal/known-focus references are already unambiguous.
+                # Resolve them from server state instead of asking the model to guess.
+                value = enforce(original, topic, {'relation':'followup','focus_keys':[],
+                                                'query':topic['topic_query'], 'clarification':''})
+            else:
+                messages = [{'role':'system','content':RESOLVE_PROMPT},
+                            {'role':'user','content':encode({'question':original,'discussion_state':payload})}]
+                response = workflow.model(graph_state, 'plan:context', messages, 'none', json_mode=False, tools_enabled=False)
+                graph_state['plan_calls'] += 1
+                from agent.rag_agent import _parse_json
+                try:
+                    value = enforce(original, topic, _parse_json(response.content))
+                except (ValueError, TypeError, KeyError):
+                    value = clarification(topic)
+        if intent_metadata is not None:
+            value['cloud_intent'] = intent_metadata
         check_request(workflow.target, graph_state['request_id'])
         with connect(workflow.target) as c:
             c.execute('''UPDATE p33_turn_contexts SET resolution_json=%s
@@ -408,6 +457,9 @@ def resolve(workflow, graph_state, context):
                                 'state_revision':context['input']['state_revision']}
     graph_state['discussion']['intent'] = value.get('intent', 'new_topic' if value['relation']=='new' else value['relation'])
     graph_state['discussion_resolution'] = value
+    if isinstance(value.get('cloud_intent'), dict):
+        graph_state['intent'] = value['cloud_intent']
+        graph_state['retrieval_tasks'] = list(value['cloud_intent'].get('tasks') or [])
     if value['relation'] == 'clarify':
         graph_state['conversation_clarification'] = value['clarification']
         return

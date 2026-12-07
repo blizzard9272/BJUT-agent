@@ -93,6 +93,20 @@ def list_documents(db_path: Path = DEFAULT_DB_PATH) -> list[dict]:
     return [dict(row) for row in rows]
 
 
+def list_document_bodies(db_path: Path = DEFAULT_DB_PATH) -> list[dict]:
+    """One local snapshot for pre-send inspection; never an HTTP response."""
+    with closing(connect(db_path)) as connection:
+        rows = connection.execute('SELECT id,title,body FROM documents ORDER BY id').fetchall()
+    return [dict(row) for row in rows]
+
+
+def list_document_scope(db_path: Path = DEFAULT_DB_PATH) -> list[dict]:
+    """Enabled/space columns next to the same local bodies for one scope decision."""
+    with closing(connect(db_path)) as connection:
+        rows = connection.execute('SELECT * FROM documents ORDER BY id').fetchall()
+    return [dict(row) for row in rows]
+
+
 def get_document(db_path: Path, document_id: int) -> dict | None:
     with closing(connect(db_path)) as connection:
         row = connection.execute("SELECT * FROM documents WHERE id = ?", (document_id,)).fetchone()

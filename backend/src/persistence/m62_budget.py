@@ -11,14 +11,14 @@ from uuid import uuid4
 
 POLICY = {
     "embedding_model": "text-embedding-v4",
-    "answer_model": "qwen3.7-flash-2026-07-15",
+    "answer_model": "deepseek-v4.1-flash",
     "region": "cn-beijing",
     "max_embedding_requests": 40,
     "max_answer_requests": 5,
     "max_cost_yuan": "2.00",
     "embedding_input_yuan_per_million": "0.5",
-    "answer_input_yuan_per_million": "0.2",
-    "answer_output_yuan_per_million": "0.8",
+    "answer_input_yuan_per_million": "2",
+    "answer_output_yuan_per_million": "8",
     "max_answer_input_bytes": 30000,
     "answer_max_output_tokens": 1500,
 }

@@ -47,7 +47,7 @@ function validResult(v) {
 }
 async function request(action, path, options = {}) {
   const current = ++version, active = controller = new AbortController()
-  const timer = setTimeout(() => active.abort('timeout'), 45000)
+  const timer = setTimeout(() => active.abort('timeout'), ['confirm', 'index'].includes(action) ? 600000 : 45000)
   busy.value = action; error.value = ''
   try {
     const data = await importRequest(path, { ...options, signal: active.signal, namespace: 'file-updates' })

@@ -2,14 +2,15 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import AppNavigation from './components/AppNavigation.vue'
 import MaterialsWorkspace from './components/MaterialsWorkspace.vue'
+import IndexStatus from './components/IndexStatus.vue'
 import ImportArticle from './components/ImportArticle.vue'
 import UploadDocument from './components/UploadDocument.vue'
 import PortalWorkspace from './components/PortalWorkspace.vue'
 import WorkspaceSubnav from './components/WorkspaceSubnav.vue'
 import ProcessingIssues from './components/ProcessingIssues.vue'
 import ChatWorkspace from './components/ChatWorkspace.vue'
-const menuOpen=ref(false), locationHash=ref(''), routeNotice=ref(''), runtimeIdentity=ref('')
-const runtimeNotice=ref(''), personalSpaceId=ref(''), runtimeError=ref(''), managedChat=ref(null), toast=ref('')
+const menuOpen=ref(false), locationHash=ref(''), routeNotice=ref('')
+const personalSpaceId=ref(''), runtimeError=ref(''), managedChat=ref(null), toast=ref('')
 const chatSidebar=ref({items:[],active:'',loading:true,error:'',hasMore:false})
 let channel, timer, materialsHash='#materials', chatScroll=0, chatFocus=null
 function normalize(hash) {
@@ -45,7 +46,7 @@ async function loadRuntime(){
   runtimeError.value=''
   try{const response=await fetch('/api/runtime',{cache:'no-store'});if(!response.ok)throw Error();const info=await response.json();
     if(info.data_space?.data_domain!=='internal_personal'||!info.data_space.space_id)throw Error()
-    personalSpaceId.value=info.data_space.space_id;runtimeIdentity.value=info.instance_id||'';runtimeNotice.value=info.generation_mode==='cloud'?'公开／合成资料隔离试用 · 云端 '+info.model:'个人资料域 · 本机 Ollama · 门户独立窗口'
+    personalSpaceId.value=info.data_space.space_id
   }catch{runtimeError.value='无法读取当前个人资料域，请核对服务后重试。'}
 }
 watch(menuOpen,value=>document.body.classList.toggle('mobile-menu-open',value))
@@ -57,11 +58,11 @@ onBeforeUnmount(()=>{window.removeEventListener('hashchange',routeChanged);phone
 </script>
 <template>
   <a class="skip-link" href="#main-content">跳到主要内容</a>
-  <AppNavigation v-model:menu-open="menuOpen" :materials-open="materialsOpen" :portal-open="portalOpen" :runtime-notice="runtimeNotice" :runtime-identity="runtimeIdentity" :managed="true" :conversations="chatSidebar" @home="home" @chat="managedChat?.resume()" @materials="openMaterials" @portal="openPortal" @conversation="managedChat?.open($event)" @conversation-updated="managedChat?.conversationUpdated($event)" @reload-conversations="managedChat?.loadList()" @more-conversations="managedChat?.loadList(true)" />
+  <AppNavigation v-model:menu-open="menuOpen" :materials-open="materialsOpen" :portal-open="portalOpen" :managed="true" :conversations="chatSidebar" @home="home" @chat="managedChat?.resume()" @materials="openMaterials" @portal="openPortal" @conversation="managedChat?.open($event)" @conversation-updated="managedChat?.conversationUpdated($event)" @reload-conversations="managedChat?.loadList()" @more-conversations="managedChat?.loadList(true)" />
   <p v-if="routeNotice" class="notice" role="status">{{ routeNotice }}</p>
   <main v-if="runtimeError" id="main-content" class="app-main"><p role="alert">{{ runtimeError }}</p><button type="button" class="btn" @click="loadRuntime">重新读取</button></main>
   <main v-if="personalSpaceId" v-show="!workspaceOpen" :id="workspaceOpen?undefined:'main-content'" class="app-main" :inert="menuOpen||workspaceOpen" tabindex="-1"><ChatWorkspace ref="managedChat" :mobile="mobile" :space-id="personalSpaceId" :visible="!workspaceOpen" @sidebar="chatSidebar=$event" @notify="notify" /></main>
-  <main v-if="materialsOpen" id="main-content" class="app-main" :inert="menuOpen" tabindex="-1"><ImportArticle v-if="importOpen" /><UploadDocument v-else-if="uploadOpen" /><MaterialsWorkspace v-else :route="locationHash" @updated="documentUpdated" /></main>
-  <main v-else-if="portalOpen" id="main-content" class="app-main" :inert="menuOpen" tabindex="-1"><WorkspaceSubnav :route="locationHash" /><ProcessingIssues v-if="issuesOpen" :route="locationHash" /><PortalWorkspace v-else :route="locationHash" /></main>
+  <main v-if="materialsOpen" id="main-content" class="app-main" :inert="menuOpen" tabindex="-1"><IndexStatus /><ImportArticle v-if="importOpen" /><UploadDocument v-else-if="uploadOpen" /><MaterialsWorkspace v-else :route="locationHash" @updated="documentUpdated" /></main>
+  <main v-else-if="portalOpen" id="main-content" class="app-main" :inert="menuOpen" tabindex="-1"><IndexStatus /><WorkspaceSubnav :route="locationHash" /><ProcessingIssues v-if="issuesOpen" :route="locationHash" /><PortalWorkspace v-else :route="locationHash" /></main>
   <div v-if="toast" class="toast" role="status">{{ toast }}</div>
 </template>

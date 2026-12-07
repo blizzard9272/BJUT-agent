@@ -13,5 +13,5 @@ if(-not $CheckOnly){
 if(-not(Test-Path -LiteralPath $parserPython -PathType Leaf)){throw 'Parser interpreter missing'}
 & $parserPython -m pip check
 if($LASTEXITCODE -ne 0){exit $LASTEXITCODE}
-& $parserPython -c "import PIL,docx,openpyxl,xlrd,pypdf,pdfplumber,pypdfium2,rapidocr_onnxruntime; print('Locked offline parser dependencies available')"
+& $parserPython -c "import PIL,docx,openpyxl,xlrd,pypdf,pdfplumber,pypdfium2; print('Parser dependencies available; OCR uses the backend cloud adapter')"
 exit $LASTEXITCODE

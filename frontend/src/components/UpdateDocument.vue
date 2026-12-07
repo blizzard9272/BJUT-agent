@@ -40,7 +40,7 @@ function validResult(value) {
 }
 async function request(action, path, method = 'POST') {
   const current = ++version, active = controller = new AbortController()
-  const timeout = setTimeout(() => active.abort('timeout'), 45000)
+  const timeout = setTimeout(() => active.abort('timeout'), ['confirm', 'index'].includes(action) ? 600000 : 45000)
   busy.value = action; error.value = ''
   try {
     const data = await importRequest(path, { method, signal: active.signal, namespace: 'document-updates' })

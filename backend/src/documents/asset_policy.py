@@ -3,6 +3,19 @@ from hashlib import sha256
 
 MAX_ORIGINAL_BYTES = 32 * 1024 * 1024
 MAX_PARSE_BYTES = 5 * 1024 * 1024
+MAX_MEDIA_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_MEDIA_PER_NOTICE = 12
+MAX_MEDIA_BYTES_PER_NOTICE = 24 * 1024 * 1024
+MAX_MEDIA_BYTES_PER_RUN = 80 * 1024 * 1024
+MEDIA_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.gif'}
+IMAGE_FORMAT_EXTENSIONS = {'JPEG': '.jpg', 'PNG': '.png', 'WEBP': '.webp', 'GIF': '.gif'}
+IMAGE_MIME_EXTENSIONS = {
+    'image/jpeg': '.jpg',
+    'image/jpg': '.jpg',
+    'image/png': '.png',
+    'image/webp': '.webp',
+    'image/gif': '.gif',
+}
 PARSE_LIMIT_REASONS = {
     'asset_pdf_page_limit': 'pdf_page_limit',
     'asset_sheet_limit': 'sheet_limit',

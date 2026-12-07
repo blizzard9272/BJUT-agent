@@ -2,6 +2,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import QuestionComposer from './QuestionComposer.vue'
 import ConversationPreview from './ConversationPreview.vue'
+import LocalMaterialFallback from './LocalMaterialFallback.vue'
 import SourcePanel from './SourcePanel.vue'
 import { conversationRequest, runConversationTurn, validateTurns } from '../conversations'
 import { copyableAnswerText } from '../answerPresentation'
@@ -17,9 +18,6 @@ const inFlight = new Map(), controllers = new Set()
 const draftKey = 'bjut-conversation-drafts:' + props.spaceId
 const currentKey = 'bjut-conversation-current:' + props.spaceId
 const pendingKey = 'bjut-conversation-prepare:' + props.spaceId
-const webKey = 'bjut-web-enabled:' + props.spaceId
-const web = ref(readStorage(webKey, false) === true)
-watch(web, value => writeStorage(webKey, Boolean(value)))
 let version = 0, listVersion = 0, disposed = false, poll, refreshBusy = false, historyController, lastRead = 0
 const busy = computed(() => preparing.value || turns.value.some(row => row.status === 'running'))
 const canSend = computed(() => !loading.value && !busy.value && !error.value)
@@ -111,14 +109,14 @@ async function loadOlder() {
   } catch (e) { if (v === version) error.value = e.message }
   finally { if (v === version) loading.value = false }
 }
-async function execute(query, ids, explicitRetry = false, useWeb = false) {
+async function execute(query, ids, explicitRetry = false) {
   if (inFlight.has(ids.request_id)) return
   const displayed = turns.value.find(row => row.request_id === ids.request_id)
   if (displayed) { displayed.status = 'running'; displayed.can_retry = false }
   const controller = new AbortController(); controllers.add(controller); inFlight.set(ids.request_id, controller)
   const timeout = setTimeout(() => controller.abort(), 330000)
   try {
-    await runConversationTurn(query, ids, explicitRetry, controller.signal, useWeb)
+    await runConversationTurn(query, ids, explicitRetry, controller.signal)
     // Always re-read authoritative persisted results rather than attaching to current UI state.
   } catch (e) {
     if (!disposed && active.value === ids.thread_id) error.value = e.name === 'AbortError'
@@ -133,8 +131,8 @@ async function send(text) {
   const v = version, tid = active.value
   preparing.value = true; error.value = ''
   const saved = readStorage(pendingKey)
-  const pending = saved?.query === text && saved?.thread_id === (tid || null) && Boolean(saved?.web) === web.value ? saved : {
-    query: text, thread_id: tid || null, client_token: crypto.randomUUID().replaceAll('-', ''), web: web.value,
+  const pending = saved?.query === text && saved?.thread_id === (tid || null) ? saved : {
+    query: text, thread_id: tid || null, client_token: crypto.randomUUID().replaceAll('-', ''),
   }
   writeStorage(pendingKey, pending)
   try {
@@ -149,14 +147,14 @@ async function send(text) {
       const data = validateTurns(await conversationRequest('/' + ids.thread_id + '/turns'))
       if (v === version) { meta.value = data.conversation; turns.value = data.items; older.value = data.next_cursor; void scrollToLatest() }
     }
-    void execute(text, ids, false, pending.web === true)
+    void execute(text, ids, false)
   } catch (e) { if (!disposed && v === version) error.value = e.message || '无法提交问题，请重试。' }
   finally { if (!disposed) preparing.value = false }
 }
 async function retry(row) {
   if (!row.can_retry) return
   error.value = ''
-  void execute(row.query, row, row.explicit_retry, row.web === true)
+  void execute(row.query, row, row.explicit_retry)
   row.status = 'running'; row.can_retry = false
 }
 async function conversationUpdated(change) {
@@ -229,26 +227,23 @@ onBeforeUnmount(() => {
       </div>
       <p v-else-if="loading" class="older-loading" role="status">正在读取更早的问答…</p>
       <button v-if="older" class="btn older-turns" type="button" :disabled="loading" @click="loadOlder">查看更早的问答</button>
-      <div v-if="newConversation" class="chat-welcome"><h2>想了解北工大的什么？</h2><p>从本地资料中查找答案，每次提问和来源都会保存在当前会话中。</p></div>
+      <div v-if="newConversation" class="chat-welcome"><h2>想了解北工大的什么？</h2><p>直接提问即可，系统会按问题自动查阅本地资料或北工大官网，并标注实际来源。</p></div>
       <div v-show="!restoring && !newConversation" ref="turnList" class="conversation-turns">
         <section v-for="row in turns" :key="row.request_id" class="conversation-turn" :data-request-id="row.request_id" :aria-label="`第${row.turn_no}轮问答`">
           <span class="sr-only">{{ dateTime(row.created_at) }}</span>
           <ConversationPreview :question="row.query" :mode="'qa'" :generated="row.sources_valid ? row.result : null" :retryable="row.can_retry"
-            :web="row.web === true" :loading="row.status === 'running'" @source="index => showSource(row, index)" @copy="copy(row)" @retry="retry(row)" @focus="composer?.focus()" />
+            :loading="row.status === 'running'" @source="index => showSource(row, index)" @copy="copy(row)" @retry="retry(row)" @focus="composer?.focus()" />
           <div v-if="!row.sources_valid" class="conversation-notice" role="status">这条历史回答的依据已变化或不可访问，内容已隐藏。请重新提问核对当前资料。</div>
           <div v-if="row.status === 'paused'" class="conversation-notice" role="status">这条提问在产生回答前中断，未调用外部服务；可以直接提交新问题，或只对本次尝试再执行一次。<button v-if="row.can_retry" type="button" class="btn" @click="retry(row)">重试本次提问</button></div>
           <p v-if="row.status === 'expired'" class="conversation-notice" role="status">本次提问已超时，可以提交新问题；原调用记录保留。</p>
-          <p v-if="row.result?.status === 'error' && !row.can_retry" class="conversation-notice">此轮不能继续重试，请提交新问题。</p>
+          <p v-if="row.result?.agent?.history_compatibility?.note" class="conversation-notice" role="status">{{ row.result.agent.history_compatibility.note }}</p>
+          <LocalMaterialFallback v-if="row.result?.error_code === 'cloud_material_denied'" :question="row.query" class="conversation-notice" />
+          <p v-else-if="row.result?.status === 'error' && !row.can_retry" class="conversation-notice">此轮不能继续重试，请提交新问题。</p>
         </section>
       </div>
       <div class="chat-composer-dock">
         <p v-if="busy" class="composer-status" role="status">本会话有一条提问正在执行或等待继续。可以切换查看其他会话。</p>
         <p v-if="limitReached" class="composer-status" role="status">已达到本会话32次提问上限，请创建新对话。</p>
-        <label class="web-switch" :class="{ on: web }">
-          <input v-model="web" type="checkbox" :disabled="busy || preparing" />
-          <span>联网查询公开网页</span>
-          <small>{{ web ? '会检索并读取北工大官网公开页面' : '仅使用现有资料回答' }}</small>
-        </label>
         <QuestionComposer ref="composer" v-model="question" compact :mobile="mobile" :disabled="!canSend || limitReached" @submit="send" @empty="emit('notify', '请先输入问题。')" />
       </div>
     </section>
@@ -268,10 +263,6 @@ onBeforeUnmount(() => {
 .new-conversation .chat-composer-dock { padding-top:0; margin-top:0; margin-bottom:auto; }
 .chat-welcome p,.composer-status { color:var(--muted, #5b7078); line-height:1.7; }
 .composer-status { font-size:13px; margin:8px 0; }
-.web-switch { display:flex; align-items:center; gap:8px; flex-wrap:wrap; font-size:13px; color:var(--muted,#5b7078); margin:0 0 8px; cursor:pointer; }
-.web-switch input { width:15px; height:15px; accent-color:var(--accent,#0b7d8f); margin:0; }
-.web-switch.on { color:var(--ink,#16343c); }
-.web-switch small { font-size:12px; opacity:.8; }
 .older-turns { align-self:center; }
 .managed-chat :deep(.chat-body) { padding-bottom:10px; }
 .managed-chat :deep(.chat-body) { overflow:visible; flex:none; }

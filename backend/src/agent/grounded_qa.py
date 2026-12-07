@@ -5,6 +5,7 @@ Optional pinned local vectors augment BM25; no cloud or portal collection.
 from __future__ import annotations
 
 import math
+import json
 import re
 from collections import Counter
 from datetime import date
@@ -37,7 +38,7 @@ def intent(query):
     return 'detail' if detail else 'overview'
 
 
-def rank_documents(query, documents, rows, *, conditions=None, dense=None):
+def rank_documents(query, documents, rows, *, conditions=None, dense=None, media_notes_by_doc=None, media_notes_by_chunk=None):
     """Recall at document level; corroborating mentions cannot outrank primary titles.
 
     Return bounded candidates as well as selections so omitted/unmatched scope is
@@ -62,59 +63,84 @@ def rank_documents(query, documents, rows, *, conditions=None, dense=None):
             'unmatched_subjects':missing,'collection_complete':False}
     frame=conditions or query_analysis.analyze_query(query)
     q = terms(query)
+    # Audience words are a separate dimension: requiring a notice to repeat
+    # "辅导员" verbatim would hide every competition addressed to a wider group.
+    role_terms = {word for words in query_analysis.ROLE_WORDS.values() for word in words}
+    topic_q = {t for t in q if t not in role_terms} or q
     if not q or not documents or not rows:
         return [], {'candidates': [], 'selected': [], 'bounded': False}
     docs = list(documents.values())
-    corpus = [query_analysis.lexical_tokens(d['title']+'\n'+d.get('body', '')) for d in docs]
+    doc_texts = {
+        d['id']: d.get('body', '') + (
+            '\n' + '\n'.join((media_notes_by_doc or {}).get(d['id']) or [])
+            if (media_notes_by_doc or {}).get(d['id']) else ''
+        )
+        for d in docs
+    }
+    corpus = [query_analysis.lexical_tokens(d['title']+'\n'+doc_texts[d['id']]) for d in docs]
     df = Counter(t for ts in corpus for t in set(ts))
     # Unknown subject words must not silently disappear behind generic matches.
     known = {t for t in q if df[t]}
     if not known and not dense:
         return [], {'candidates': [], 'selected': [], 'bounded': False}
     weights = {t: math.log(1+(len(docs)+1)/(1+df[t])) for t in q}
-    denominator = len(q)
+    denominator = len(topic_q)
     scores = BM25Plus(corpus).get_scores(sorted(known))
     by_doc = {}
     for row in rows:
         by_doc.setdefault(row['document_id'], []).append(row)
-    ranked = []; relevance={}; rejected=[]
+    ranked = []; relevance={}; rejected=[]; expired=[]
     task=answer_task.plan(query)
     # Event heads are necessary subject evidence. A time-only article can
     # never stand in for the requested competition, meeting or activity.
     core=q & {'竞赛','会议','讲座','活动'}
     for doc, ts, score in zip(docs, corpus, scores):
         present = known.intersection(ts)
-        coverage = len(present)/denominator
+        coverage = len(present & topic_q)/denominator
         title_terms=query_analysis.lexical_terms(doc['title'])
-        title_coverage = len(q & title_terms)/denominator
+        title_coverage = len(topic_q & title_terms)/denominator
         title_match = not quoted or any(' '.join(s.split()) in ' '.join(doc['title'].split()) for s in quoted)
         semantic=(dense or {}).get(doc['id'],{})
         semantic_supported=semantic.get('score',-1)>=DENSE_MIN_SCORE
-        if ((coverage < .60 and not semantic_supported) or not core.issubset(set(ts))
+        audience_hit=query_analysis.audience_match(query,doc['title'],doc_texts[doc['id']])
+        # A source that names the asked-about group and carries the event head is
+        # strong evidence even when the question's other words never appear in it.
+        if ((coverage < .60 and not semantic_supported and not audience_hit) or not core.issubset(set(ts))
                 or not title_match or not by_doc.get(doc['id'])):
             continue
-        support=answer_task.source_support(task,doc['title'],doc.get('body',''))
+        support=answer_task.source_support(task,doc['title'],doc_texts[doc['id']])
         if not support['accepted']:
             rejected.append({'document_id':doc['id'],'reason':support['reason']})
             continue
-        audience=query_analysis.audience_support(frame,doc['title']+'\n'+doc.get('body',''))
+        audience=query_analysis.audience_support(frame,doc['title']+'\n'+doc_texts[doc['id']])
         dates=query_analysis.date_evidence(doc.get('body',''),doc['title'],as_of=date.fromisoformat(frame['as_of']),published_at=doc.get('published_at'))
         current_list=bool(frame['relative_time'] and intent(query)=='overview' and not quoted
                           and re.search(r'参加|参与|报名|可报|能报',query))
         if intent(query)=='overview' and not quoted and audience<0:continue
-        if current_list and dates['availability']=='registration_ended':continue
+        if query_analysis.role_conflict(query,doc['title'],doc_texts[doc['id']]):
+            rejected.append({'document_id':doc['id'],'reason':'audience_excluded'})
+            continue
         if current_list and frame['registration_phase']=='open_only' and dates['availability'] in {'registration_upcoming','registration_ended'}:continue
-        if (task['actionable'] and (not frame['explicit_years'] or frame['relative_time'])
+        if current_list and dates['availability']=='registration_ended':
+            # "可以参加" means still available; the ended source is reported as
+            # coverage, not offered as a current option, and never silently lost.
+            expired.append({'document_id':doc['id'],'title':doc['title'],
+                            'availability':dates['availability']})
+            rejected.append({'document_id':doc['id'],'reason':'registration_ended'})
+            continue
+        if (task['actionable'] and not frame['relative_time'] and not frame['explicit_years']
                 and dates['availability']=='registration_ended'):
             rejected.append({'document_id':doc['id'],'reason':'application_ended'})
             continue
         primary=title_coverage>=PRIMARY_TITLE_COVERAGE and (not core or core.issubset(title_terms))
         relevance[doc['id']]={'primary':primary,'audience_support':audience,'availability':dates['availability'],
-                             'purpose':support['purpose']}
+                             'purpose':support['purpose'],'audience_hit':audience_hit}
         if dense is not None:
             relevance[doc['id']].update(dense_score=round(semantic.get('score',0),6),
                                        semantic_candidate=semantic_supported)
-        best = max(by_doc[doc['id']], key=lambda r: sum(weights[t] for t in present & query_analysis.lexical_terms(r['body'])))
+        best = max(by_doc[doc['id']], key=lambda r: sum(weights[t] for t in present & query_analysis.lexical_terms(
+            r['body'] + ('\n' + '\n'.join((media_notes_by_chunk or {}).get(r['id']) or []) if (media_notes_by_chunk or {}).get(r['id']) else '')
+        )))
         if coverage<.60 and semantic_supported:best=semantic['base']
         ranked.append((title_coverage, coverage, float(score), doc, best))
     if dense is not None:
@@ -126,16 +152,26 @@ def rank_documents(query, documents, rows, *, conditions=None, dense=None):
             for position,row in enumerate(route,1):fused[row[3]['id']]+=1/(60+position)
         ranked=[(a,b,fused[d['id']],d,base) for a,b,score,d,base in ranked]
     time_order={'registration_open':4,'registration_upcoming':3,'deadline_not_passed_start_unconfirmed':2,'unknown':1,'registration_ended':0}
-    ranked.sort(key=lambda r: (relevance[r[3]['id']]['primary'],relevance[r[3]['id']]['audience_support'],
+    # When the question names an audience, the source that states that audience
+    # outranks a source that merely repeats the event word: the group is part of
+    # the question, not a soft preference.
+    ranked.sort(key=lambda r: (relevance[r[3]['id']]['audience_hit'],relevance[r[3]['id']]['primary'],
+        relevance[r[3]['id']]['audience_support'],
         relevance[r[3]['id']]['purpose']=='application' if task['actionable'] else False,
         time_order[relevance[r[3]['id']]['availability']] if frame['relative_time'] or task['actionable'] else 0,r[2],r[1]),reverse=True)
     candidates = ranked[:MAX_CANDIDATES]
     # When primary documents exist, incidental reports mentioning the same event
     # are secondary evidence, not separate events or negative qualification proof.
     primary = [r for r in candidates if relevance[r[3]['id']]['primary']]
-    pool = ([r for r in candidates if relevance[r[3]['id']]['primary'] or
-             relevance[r[3]['id']].get('semantic_candidate')] if dense is not None else primary) or candidates
-    if intent(query) == 'detail' and primary:
+    # A notice addressed to the group the asker named is a candidate event even
+    # when its title does not repeat the event category word.
+    addressed = [r for r in candidates if relevance[r[3]['id']]['audience_hit']]
+    if dense is not None:
+        pool = ([r for r in candidates if relevance[r[3]['id']]['primary'] or
+                 relevance[r[3]['id']].get('semantic_candidate')] or addressed or primary) or candidates
+    else:
+        pool = (addressed + [r for r in primary if r not in addressed]) or candidates
+    if intent(query) == 'detail' and primary and not addressed:
         strongest=max(r[0] for r in primary)
         pool=[r for r in primary if r[0]>=strongest*.85]
     selected, seen = [], set()
@@ -153,6 +189,7 @@ def rank_documents(query, documents, rows, *, conditions=None, dense=None):
         'selected':[r[3]['id'] for r in selected],
         'bounded': len(pool)>len(selected) or len(ranked)>MAX_CANDIDATES,
         'task':task,'rejected_candidates':rejected[:MAX_CANDIDATES],
+        'expired_candidates':expired[:MAX_CANDIDATES],
         'collection_complete': False}
     return selected, metadata
 
@@ -233,16 +270,36 @@ def explicit_document_ids(query, documents, planned_title=''):
 
 def search_and_read(query, target, rewritten_query=None, *, use_vectors=False, document_ids=None,
                     target_title='',
-                    exclude_items=None, search_topic=''):
+                    exclude_items=None, search_topic='', required_items=None, evidence_mode=False,
+                    summary_query=None, constraint_query=None):
     from retrieval.search import load_snapshot, make_hit
     from integrations.local_model import evidence_allowed
     from agent import section_read
-    _, documents, rows, _ = load_snapshot(target)
-    allowed = {k:v for k,v in documents.items() if evidence_allowed(target,v)}
+    asked_items = []
+    for item in required_items or []:
+        normalized = ' '.join(str(item).split())[:200]
+        if normalized and normalized not in asked_items:
+            asked_items.append(normalized)
+        if len(asked_items) == 8:
+            break
+    reading_query = query + (('\n待核实事项：' + '；'.join(asked_items)) if asked_items else '')
+    state, documents, rows, _ = load_snapshot(target)
+    full_ids = [row['id'] for row in rows] if evidence_mode else []
+    from security.cloud_scope import allowed_document_ids, material_scope, configuration as cloud_configuration
+    cloud = cloud_configuration(target)
+    # One policy load decides the whole cloud scope. A named batch still binds
+    # every source's exact fingerprint; a library batch admits each enabled
+    # document of this space, and per-read version checks still apply.
+    if cloud:
+        visible = allowed_document_ids(target, documents, cfg=cloud)
+        allowed = {k: v for k, v in documents.items() if k in visible}
+    else:
+        allowed = {k: v for k, v in documents.items() if evidence_allowed(target, v)}
     from persistence.asset_store import filter_documents, related_ids, requested_ids
     allowed = filter_documents(target, allowed)
     rows = [row for row in rows if row['document_id'] in allowed]
-    named_ids=explicit_document_ids(query,allowed,target_title)
+    named_ids=(explicit_document_ids(constraint_query or query,allowed,target_title)
+               or explicit_document_ids(query,allowed,target_title))
     if named_ids:
         document_ids=named_ids
     if not document_ids:
@@ -265,6 +322,53 @@ def search_and_read(query, target, rewritten_query=None, *, use_vectors=False, d
         excluded = excluded_document_ids(allowed, exclude_items, search_topic)
         allowed = {did:doc for did,doc in allowed.items() if did not in excluded}
         rows = [row for row in rows if row['document_id'] not in excluded]
+    if evidence_mode:
+        from time import perf_counter
+        from agent import evidence_reader
+        from retrieval import evidence_retrieval
+        if focused:
+            if any(document_id not in allowed for document_id in document_ids):
+                from integrations.llm_client import ModelError
+                raise ModelError('sources_changed')
+            anchors = list(dict.fromkeys(document_ids))
+            if summary_query:
+                anchors = anchors[:1] if not named_ids else list(named_ids)
+            ranked = [(row['id'], 1.0) for did in anchors
+                      for row in [next((r for r in rows if r['document_id'] == did), None)] if row]
+            metadata = {'mode': 'conversation_focus_document', 'embedding_status': 'not_used'}
+        elif summary_query and re.search(r'《[^》]+》', constraint_query or query):
+            ranked, metadata = [], {'mode': 'named_document_missing', 'embedding_status': 'not_used'}
+        else:
+            rows = [row for row in rows if evidence_reader.compatible(
+                constraint_query or query, allowed[row['document_id']]['title'])]
+            ranked, metadata = evidence_retrieval.recall(
+                query, allowed, rows, state, full_ids, evidence_retrieval.configuration(target) or {}, target=target)
+        chunks = {row['id']: row for row in rows}
+        selected, seen = [], set()
+        for chunk_id, score in ranked:
+            row = chunks[chunk_id]
+            doc_id = row['document_id']
+            if doc_id in seen:
+                continue
+            seen.add(doc_id)
+            selected.append((0, 0, score, allowed[doc_id], row))
+            if len(selected) == evidence_reader.MAX_CANDIDATES:
+                break
+        if summary_query and not focused:
+            selected = selected[:1]
+        read_started = perf_counter()
+        from retrieval import media_caption_index
+        notes_by_chunk = media_caption_index.chunk_notes_map(target, allowed, rows)
+        local, reads, reading = evidence_reader.read_selected(
+            reading_query, target, selected, rows, asked_items,
+            summarize=bool(summary_query), focused=focused,
+            media_notes_by_chunk=notes_by_chunk)
+        metadata.update(candidates=len(selected), read_documents=len(reading['read_documents']),
+                        characters=reading['characters'], adjacent_characters=reading['adjacent_characters'],
+                        segments=len(reads), reading_ms=round((perf_counter() - read_started) * 1000, 2))
+        return {'local': local, 'expanded_reads': reads, 'retrieval_pipeline': [metadata],
+                'output': {'status': 'ok' if reads else 'no_results',
+                           'embedding_status': metadata['embedding_status']}}
     if focused:
         from integrations.llm_client import ModelError
         if len(document_ids) > MAX_DOCUMENTS or any(i not in allowed for i in document_ids):
@@ -310,11 +414,23 @@ def search_and_read(query, target, rewritten_query=None, *, use_vectors=False, d
             if error.code not in {'local_retrieval_uncertain','local_retrieval_unavailable','local_model_busy','local_retrieval_index_invalid'}:raise
             vector_meta={'embedding_status':'degraded','embedding_error':error.code}
     if not focused:
-        selected, metadata = rank_documents(query, allowed, rows,dense=dense)
+        from retrieval import media_caption_index
+        notes_by_chunk = media_caption_index.chunk_notes_map(target, allowed, rows)
+        notes_by_doc: dict[int, list[str]] = {}
+        for row in rows:
+            if row['id'] in notes_by_chunk:
+                notes_by_doc.setdefault(row['document_id'], []).extend(notes_by_chunk[row['id']])
+        selected, metadata = rank_documents(
+            query, allowed, rows, dense=dense,
+            media_notes_by_doc=notes_by_doc, media_notes_by_chunk=notes_by_chunk,
+        )
     # One fallback may reuse the native plan, without discarding topic anchors.
     if (not focused and not selected and rewritten_query and rewritten_query.strip()!=query.strip()
             and query_analysis.safe_rewrite(query,rewritten_query)):
-        fallback,detail=rank_documents(rewritten_query,allowed,rows,conditions=query_analysis.analyze_query(query),dense=dense)
+        fallback,detail=rank_documents(
+            rewritten_query, allowed, rows, conditions=query_analysis.analyze_query(query),
+            dense=dense, media_notes_by_doc=notes_by_doc, media_notes_by_chunk=notes_by_chunk,
+        )
         if fallback:
             selected=fallback;metadata=detail
             metadata['fallback_query']=rewritten_query
@@ -324,33 +440,67 @@ def search_and_read(query, target, rewritten_query=None, *, use_vectors=False, d
                         fusion='rrf_document_k60' if dense is not None else None,
                         dense_min_score=DENSE_MIN_SCORE,reranker=None,
                         embedding_status='ready' if dense is not None else 'degraded')
+    # Retrieval coverage is reported, not inferred: the caller can distinguish a
+    # library with no match from a vector route that was unavailable this turn.
+    metadata['index_coverage'] = {
+        'material_scope': material_scope(cloud) if cloud else 'local',
+        'scope_documents': len(documents), 'keyword_documents': len(allowed),
+        'vector_documents': len(dense) if (use_vectors and not focused and dense is not None) else 0,
+        'vector_route': bool(use_vectors and not focused)}
     metadata['excluded_document_ids'] = sorted(excluded)
+    metadata['asked_items'] = asked_items
     local, reads, total = {}, {}, 0
+    unreadable=[]
     for _, _, score, document, row in selected:
         base = make_hit(row, document, score, target)
-        seed = section_read.read_best_candidate(query, {'base':('L1',base)}, target)
+        try:
+            seed = section_read.read_best_candidate(reading_query, {'base':('L1',base)}, target)
+        except (ValueError, OSError):
+            # A source whose stored text cannot be re-read is reported as
+            # unavailable instead of aborting the whole retrieval branch.
+            unreadable.append(document['id'])
+            continue
         from documents.pdf_documents import document_pages
         pages = document_pages(document)
         scopes = [(p['body'],p['page_number']) for p in pages if p['body']] if pages else [(document.get('body',''),None)]
         document_chars=0
         for scope,page in scopes:
-            for excerpt, strategy, whole in select_sections(scope, query):
+            locator_cursor = 0
+            for excerpt, strategy, whole in select_sections(scope, reading_query):
                 if strategy=='bounded_attachment_blocks':metadata['bounded']=True
                 if total+len(excerpt)>MAX_TOTAL_CHARS or document_chars+len(excerpt)>MAX_SECTION_CHARS:
                     metadata['bounded']=True; continue
+                offset = scope.find(excerpt, locator_cursor)
+                if offset < 0:
+                    offset = scope.find(excerpt)
+                if offset < 0:
+                    # Section selection is required to return an exact source
+                    # slice.  Failing closed keeps the branch from inventing a
+                    # locator for transformed text.
+                    continue
+                end = offset + len(excerpt)
+                locator_cursor = end
                 page_row = next((r for r in rows if r['document_id']==document['id'] and r.get('page_number')==page), None)
                 if page_row is None: continue
                 key='L'+str(len(reads)+1)
                 hit = make_hit(page_row,document,score,target)
+                locator = ((f'物理第{page}页；页内字符{offset + 1}—{end}' if page else
+                            f'正文字符{offset + 1}—{end}') +
+                           ('；全文' if whole else '；相关完整章节/段落'))
                 read = dict(seed, citation_key=key, excerpt=excerpt,
                     excerpt_sha256=section_read.body_sha256(excerpt), _base_hit=hit,
-                    strategy=strategy, locator=(f'物理第{page}页；' if page else '')+('全文' if whole else '相关完整章节/段落'),
+                    strategy=strategy, locator=locator,
                     complete=True, parent_complete=whole and len(scopes)==1,
-                    required_items=[], page_number=page, parent_characters=len(document.get('body','')))
+                    required_items=[], page_number=page, parent_characters=len(document.get('body','')),
+                    offset=offset, end=end,
+                    asked_item_coverage=[{'key': item,
+                        'covered': bool(terms(item)) and terms(item).issubset(terms(excerpt))}
+                        for item in asked_items])
                 section_read.validate_read(read,target)
                 reads[key]=read; local[key]=(key,hit); total+=len(excerpt); document_chars+=len(excerpt)
     metadata['read_documents']=sorted({r['document_id'] for r in reads.values()})
     metadata['unread_candidates']=[d for d in metadata['selected'] if d not in metadata['read_documents']]
+    if unreadable:metadata['unreadable_documents']=sorted(unreadable)
     return {'local':local, 'expanded_reads':reads, 'retrieval_pipeline':[metadata],
         'query_conditions':query_analysis.analyze_query(query),
         'searched_local_queries':[query], 'output':{'status':'ok' if reads else 'no_results',
@@ -368,6 +518,19 @@ REVIEW = '''检查并修订草稿，始终对照本条资料原文，不按逐�
 保留操作的先后关系和不同渠道职责，不把进入通知群等同于完成报名。联系人不完整时只说可见部分，不猜测。
 只有当前完整原文确实缺少用户必要信息时才可说未说明；只读相关章节时只能说本轮证据未取得。不要泛加风险声明或复述检索过程。
 本次输出是可直接展示的修订答案，不是审查意见。没有相关支持则paragraphs为空；citations仅用当前原文key。'''
+
+
+def semantic_review_request(question, draft, cited_originals, trigger_reasons, schema):
+    """Reuse the original-text review rules for the independent candidate Judge."""
+    prompt=(REVIEW+'\n本轮只判断、不直接改写答案。逐项拆分草稿中的事实结论，只能对照该段引用的原文判断。'
+            '另检查对象、时间、否定、范围、阶段和适用条件；不得用常识或模型记忆补证。'
+            '每个段落至少返回一项。status只能为supported、contradicted或insufficient；'
+            '引用原文明确支持才是supported。只输出符合JSON Schema的对象：'+
+            json.dumps(schema,ensure_ascii=False,separators=(',',':')))
+    payload={'question':question,'draft':draft,'cited_originals':cited_originals,
+             'trigger_reasons':trigger_reasons}
+    return [{'role':'system','content':prompt},
+            {'role':'user','content':json.dumps(payload,ensure_ascii=False,separators=(',',':'))}]
 
 
 _DATE_RANGE = re.compile(

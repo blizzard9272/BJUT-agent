@@ -10,6 +10,7 @@ import re
 import sqlite3
 
 from sqlalchemy import create_engine,event
+from sqlalchemy.engine import make_url
 from sqlalchemy.pool import NullPool,QueuePool
 from sqlalchemy.exc import SQLAlchemyError
 import psycopg
@@ -36,7 +37,9 @@ def configuration(path):
 @lru_cache(maxsize=16)
 def engine_for(path):
     cfg = configuration(path)
-    local=cfg.get('local_model_only') is True
+    # Database locality is independent of whether answer generation uses a cloud
+    # model. Reuse loopback connections in either mode; retain NullPool remotely.
+    local=cfg.get('local_model_only') is True or make_url(cfg['url']).host in {'127.0.0.1','::1','localhost'}
     engine=create_engine(cfg['url'], poolclass=QueuePool if local else NullPool,
                          **({'pool_size':3,'max_overflow':2,'pool_timeout':5} if local else {}),
                          connect_args={'connect_timeout': 5, 'application_name': 'bjut-p1'})

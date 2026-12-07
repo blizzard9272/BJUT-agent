@@ -1,9 +1,9 @@
-# 运维工程入口
+# 运维入口
 
-正式入口为根 scripts/project.ps1。backup/restore 调用这里唯一的 asset_backup.py；源目标必须明确，恢复只允许全新目标，失败现场保留。BJUT_INFRA_ROOT 指向基础设施运行根，BJUT_PG_BIN 为已有 PostgreSQL bin，BJUT_PG_PORT 为独立端口；不修改安装/集群或调用生产。
+日常启停与状态检查统一使用 `scripts/project.ps1`。这里保留数据库创建/迁移、云授权、联网策略、备份恢复、索引及中断账本管理的必要工具，不包含其他演示服务启动器。
 
-第三阶段源码检查点仅发布正式运维工具：local_services管理基础设施身份和进程；cloud_admin管理云端授权；web_service管理持久联网配置；web_migrate及数据库/附件/会话升级脚本执行显式迁移；close_interrupted用于有依据的中断收口。操作均须使用明确的本机目标和当前授权，不从历史默认路径启动服务。
+`local_services.py` 核对基础设施与进程身份；`cloud_admin.py` 管理明确目标的云授权；`web_service.py` 管理联网策略；`web_migrate.py`、数据库及 upgrade 脚本执行显式迁移。`candidate_ledger.py` 只读报告当前图的请求关联和额度，不启动候选应用。
 
-数据库模块p1_database/p1_restore/p2_database/p3_database保留为现有目标初始化、迁移及恢复依赖。文件锁由operation_lock提供，恢复账本编号显式绑定备份清单，不再导入演示环境。Ollama/PG/Office仍为显式配置的独立安装。
+backup/restore 使用 `asset_backup.py`，文件锁由 `operation_lock.py` 提供；恢复只能进入全新目标，失败现场保留。操作前读取帮助，并绑定明确的本机配置和目标。
 
-测试、模拟供应商、演示启动、试用配置、诊断探针、离线核验和一次性账本补记程序不随本版本发布；本机原文件与证据保留。源码提交不会自动启动服务、迁移数据库、生成索引或调用供应商。
+历史试用、探针、演示和一次性迁移材料在本机 var/archive 内，不进入源码交付。

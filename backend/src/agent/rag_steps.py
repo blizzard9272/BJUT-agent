@@ -54,11 +54,18 @@ def bind_reservation(connection, path, ledger_id):
     request=web_scope.request_limits()
     limit={'firecrawl_search':request['searches_per_request'],
            'firecrawl_read':request['reads_per_request'],'model':7}.get(provider)
+    if provider=='embedding' and step['key'].startswith('retrieval:'):
+        limit=2
     if limit is not None and existing>=limit: raise ModelError('rag_turn_limit')
     if provider=='model':
-        stage='plan:%' if step['key'].startswith('plan:') else 'format'
+        if step['key'].startswith('plan:'):
+            stage='plan:%';stage_limit=6
+        elif step['key']=='intent':
+            stage='intent';stage_limit=1
+        else:
+            stage='answer' if step['key']=='answer' else 'format';stage_limit=1
         used=connection.execute('''SELECT COUNT(*) FROM p2_attempts a JOIN rag_requests r
             ON r.request_id=a.ledger_id WHERE a.request_id=? AND r.provider='model' AND a.step_key LIKE ?''',(step['request_id'],stage)).fetchone()[0]
-        if used >= (6 if stage=='plan:%' else 1):raise ModelError('rag_turn_limit')
+        if used >= stage_limit:raise ModelError('rag_turn_limit')
     connection.execute('INSERT INTO p2_attempts(ledger_id,request_id,step_key,attempt) VALUES(?,?,?,?)',
                        (ledger_id,step['request_id'],step['key'],step['attempt']))

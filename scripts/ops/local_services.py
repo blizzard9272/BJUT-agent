@@ -114,9 +114,10 @@ def model(spec):
     if any(models.get(name)!=digest for name,digest in config['expected_models'].items()):raise RuntimeError('model_digest_mismatch')
 
 def main():
-    parser=argparse.ArgumentParser();parser.add_argument('action',choices=['start','database']);parser.add_argument('--config',type=Path,required=True);args=parser.parse_args()
-    spec=load(args.config);database(spec)
-    if args.action=='start':model(spec)
+    parser=argparse.ArgumentParser();parser.add_argument('action',choices=['start','database','model']);parser.add_argument('--config',type=Path,required=True);args=parser.parse_args()
+    spec=load(args.config)
+    if args.action!='model':database(spec)
+    if args.action!='database':model(spec)
     print(json.dumps({'local_services_ready':True,'database_only':args.action=='database','inference_calls':0,'shared_service_stops':0}))
 if __name__=='__main__':
     try:main()

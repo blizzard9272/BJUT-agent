@@ -94,12 +94,16 @@ export async function readDocuments(id, signal) {
   return data
 }
 
-export async function readPersonalMaterials({ query = '', sourceKind = 'all', enabled = 'all', portalCategory = 'all', signal } = {}) {
+export async function readPersonalMaterials({ query = '', sourceKind = 'all', enabled = 'all', portalCategory = 'all',
+  mediaReview = 'all', publishedFrom = '', publishedTo = '', signal } = {}) {
   const params = new URLSearchParams()
   if (query.trim()) params.set('q', query.trim())
   if (sourceKind !== 'all') params.set('source_kind', sourceKind)
   if (enabled !== 'all') params.set('enabled', enabled)
   if (portalCategory !== 'all') params.set('portal_category', portalCategory)
+  if (['pending', 'suspected_text', 'has_media'].includes(mediaReview)) params.set('media_review', mediaReview)
+  if (publishedFrom) params.set('published_from', publishedFrom)
+  if (publishedTo) params.set('published_to', publishedTo)
   const response = await fetch('/api/p33/materials?' + params.toString(), { signal, cache: 'no-store' })
   if (!response.ok) throw new Error('暂时无法读取资料列表，请检查服务后重试。')
   const data = await response.json()
@@ -202,21 +206,31 @@ export async function readAgentAnswer(query, signal, history = [], retry = false
 }
 
 export function validateAgentAnswer(data, query) {
-  const external = source => source?.origin === 'external' && source.source_kind === 'web'
+  const external = source => source?.origin === 'external' && ['web', 'public_web'].includes(source.source_kind)
     && Number.isInteger(source.citation_id) && source.citation_id > 0 && Boolean(source.title && source.excerpt && source.locator)
     && documentUrl(source.url) && /^https:\/\/(?:[a-z0-9-]+\.)*bjut\.edu\.cn(?::443)?(?:[/?#]|$)/i.test(source.url)
     && source.document_id == null && source.chunk_id == null && source.page_number == null && source.view_url == null
   const local = source => source?.origin === 'local' && Number.isInteger(source.citation_id) && source.citation_id > 0
     && Number.isInteger(source.chunk_id) && Boolean(source.excerpt && source.locator) && validSource(source)
+  // Candidate evidence carries document versions instead of index chunks; it has
+  // no chunk_id and must not be forced through the legacy index-hit shape.
+  const candidateLocal = source => source?.origin === 'local'
+    && ['local_document', 'attachment'].includes(source.source_kind)
+    && Number.isInteger(source.citation_id) && source.citation_id > 0
+    && Number.isInteger(source.document_id) && source.document_id > 0
+    && source.chunk_id == null && source.view_url == null
+    && Boolean(source.title && source.excerpt && source.locator)
   const portal = source => source?.origin === 'portal' && Number.isInteger(source.citation_id) && source.citation_id > 0
     && Boolean(source.excerpt && source.locator) && validSource(source)
+  const knowledge = data?.agent?.candidate?.routing?.mode === 'knowledge'
   if (data.kind !== 'qa' || data.query !== query || !['ok', 'insufficient', 'error'].includes(data.status)
     || !Array.isArray(data.paragraphs) || !Array.isArray(data.sources) || !Array.isArray(data.unknowns)
     || !Array.isArray(data.retrieval?.hits) || data.retrieval.query !== query
-    || data.sources.some(source => !(local(source) || external(source) || portal(source)))
-    || data.retrieval.hits.some(hit => !(local(hit) || portal(hit)))
-    || data.paragraphs.some(p => !p.text || !Array.isArray(p.scope_contexts) || !Array.isArray(p.source_ids) || !p.source_ids.length
-      || p.source_ids.some(id => !data.sources.some(source => source.citation_id === id)))
+    || data.sources.some(source => !(local(source) || candidateLocal(source) || external(source) || portal(source)))
+    || data.retrieval.hits.some(hit => !(local(hit) || candidateLocal(hit) || portal(hit)))
+    || data.paragraphs.some(p => !p.text || !Array.isArray(p.scope_contexts) || !Array.isArray(p.source_ids)
+      || (p.source_ids.length ? p.source_ids.some(id => !data.sources.some(source => source.citation_id === id))
+        : !(knowledge && !data.sources.length)))
     || (data.status !== 'ok' && data.paragraphs.length)) {
     throw new Error('回答数据或来源校验未通过，未显示生成内容。')
   }
@@ -289,4 +303,82 @@ export async function setAgentDocumentConsent(documentId, fingerprint, allowed, 
     throw new Error(data.detail?.message || '资料已收录，但外部AI使用授权没有变更。')
   }
   return data
+}
+
+export function isSafeArticleMediaUrl(url) {
+  return typeof url === 'string' && /^\/api\/p33\/assets\/[a-f0-9]{32}\/media\?version_id=[a-f0-9]{32}$/.test(url)
+}
+
+async function mediaRequest(path, { method = 'GET', body, fingerprint, signal } = {}) {
+  const headers = {}
+  if (fingerprint) headers['X-Parent-Fingerprint'] = fingerprint
+  if (body !== undefined) headers['Content-Type'] = 'application/json'
+  const response = await fetch('/api/p33' + path, {
+    method,
+    signal,
+    cache: 'no-store',
+    headers,
+    ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+  })
+  const data = await response.json().catch(() => ({}))
+  if (!response.ok) {
+    const error = new Error(data.detail?.message || data.detail || '配图操作未完成，请稍后重试。')
+    error.code = data.detail?.code
+    error.httpStatus = response.status
+    throw error
+  }
+  return data
+}
+
+export function readDocumentMedia(documentId, signal) {
+  return mediaRequest(`/documents/${documentId}/media`, { signal })
+}
+
+export function updateArticleMedia(assetId, payload, fingerprint, signal) {
+  return mediaRequest(`/assets/${assetId}/media`, { method: 'PATCH', body: payload, fingerprint, signal })
+}
+
+export function markDocumentMediaReviewed(documentId, fingerprint, signal) {
+  return mediaRequest(`/documents/${documentId}/media/mark-reviewed`, { method: 'POST', fingerprint, signal })
+}
+
+export function deleteArticleMedia(assetId, { blacklistDuplicate = false, reason = 'duplicate_junk' } = {}, fingerprint, signal) {
+  const params = new URLSearchParams({
+    blacklist_duplicate: blacklistDuplicate ? 'true' : 'false',
+    reason,
+  })
+  return mediaRequest(`/assets/${assetId}/media?${params.toString()}`, { method: 'DELETE', fingerprint, signal })
+}
+
+export function fetchArticleMedia(assetId, fingerprint, signal) {
+  return mediaRequest(`/assets/${assetId}/media/fetch`, { method: 'POST', fingerprint, signal })
+}
+
+export function verifyArticleMedia(assetId, fingerprint, signal) {
+  return mediaRequest(`/assets/${assetId}/verify`, { method: 'POST', fingerprint, signal })
+}
+
+export function approveArticleMedia(assetId, destinationId, fingerprint, signal) {
+  return mediaRequest(`/assets/${assetId}/approve`, {
+    method: 'POST',
+    body: { destination_id: destinationId },
+    fingerprint,
+    signal,
+  })
+}
+
+export function triggerArticleMediaOcr(assetId, fingerprint, signal) {
+  return mediaRequest(`/assets/${assetId}/ocr`, { method: 'POST', fingerprint, signal })
+}
+
+export function readAssetJob(jobId, signal) {
+  return mediaRequest(`/asset-jobs/${jobId}`, { signal })
+}
+
+export function readMediaBlacklist(signal) {
+  return mediaRequest('/media-blacklist', { signal })
+}
+
+export function removeMediaBlacklist(sha256, signal) {
+  return mediaRequest(`/media-blacklist/${sha256}`, { method: 'DELETE', signal })
 }

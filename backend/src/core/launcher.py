@@ -73,6 +73,9 @@ def clean_environment() -> dict:
              'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH')
     env = {name: os.environ[name] for name in names if os.environ.get(name)}
     env.update({'PYTHONUTF8': '1', 'PYTHONIOENCODING': 'utf-8'})
+    temporary = HOME / 'runtime' / 'tmp'
+    temporary.mkdir(parents=True, exist_ok=True)
+    env.update(TEMP=str(temporary), TMP=str(temporary))
     for name in ('BJUT_SOURCE_ROOT','BJUT_RUNTIME_ROOT','BJUT_RUNTIME_FILE','BJUT_FRONTEND_DIST','BJUT_COLLECTOR_ROOT','BJUT_PARSER_ROOT','BJUT_PARSER_SOURCE_ROOT','BJUT_VERSION_FILE'):
         env[name] = os.environ[name]
     for name in ('BJUT_COLLECTOR_PORT','BJUT_PROXY_PORT','BJUT_DOC_WSL_DISTRIBUTION',

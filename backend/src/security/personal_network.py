@@ -22,7 +22,7 @@ def web_request_allowed(url, method):
         return False
 
 
-def install(log_path: Path, *, database_port: int = 55432, collector_port: int = 18106, cloud_endpoint=None, embedding_endpoint=None, portal_enabled=None):
+def install(log_path: Path, *, database_port: int = 55432, collector_port: int = 18106, cloud_endpoint=None, embedding_endpoint=None, ocr_endpoint=None, portal_enabled=None, local_embedding=False):
     global _installed
     if _installed:
         return
@@ -45,21 +45,27 @@ def install(log_path: Path, *, database_port: int = 55432, collector_port: int =
     from urllib.parse import urlsplit
     from security.cloud_scope import capability
     from security.cloud_embedding import capability as embedding_capability
+    from integrations.cloud_ocr import capability as ocr_capability
     from security.portal_runtime import bridge_request
     from security import web_scope
     import ipaddress
     cloud_host = urlsplit(cloud_endpoint).hostname if cloud_endpoint else None
     embedding_host = urlsplit(embedding_endpoint).hostname if embedding_endpoint else None
+    ocr_host = urlsplit(ocr_endpoint).hostname if ocr_endpoint else None
     addresses_by_host = {}
     def active_hosts():
         hosts=set()
         if capability.get() and cloud_host:hosts.add(cloud_host)
         grant=embedding_capability.get()
         if grant and grant['endpoint']==embedding_endpoint and embedding_host:hosts.add(embedding_host)
+        ocr_grant = ocr_capability.get()
+        if ocr_grant and ocr_grant['endpoint'] == ocr_endpoint and ocr_host:hosts.add(ocr_host)
         if web_scope.host_open():hosts.add(web_scope.HOST)
         return hosts
     if cloud_host:
         allowed_ports = {database_port}
+    if local_embedding:
+        from retrieval.evidence_retrieval import loopback_embedding
 
     def record(kind, address, allowed):
         with lock:
@@ -71,6 +77,8 @@ def install(log_path: Path, *, database_port: int = 55432, collector_port: int =
         try:
             host, port = address[0], int(address[1])
             if cloud_host and portal_enabled and bridge_request.get() and host in {'127.0.0.1','::1'} and port==collector_port:
+                return True
+            if local_embedding and host == '127.0.0.1' and port == 11435 and loopback_embedding.get():
                 return True
             if port == 443 and any(host in addresses_by_host.get(h,set()) for h in active_hosts()):
                 return True
@@ -135,9 +143,15 @@ def install(log_path: Path, *, database_port: int = 55432, collector_port: int =
         grant=embedding_capability.get()
         embedding=bool(embedding_endpoint and grant and grant['endpoint']==embedding_endpoint
                        and request.method=='POST' and url==embedding_endpoint)
+        ocr_grant = ocr_capability.get()
+        ocr = bool(ocr_endpoint and ocr_grant and ocr_grant['endpoint'] == ocr_endpoint
+                   and request.method == 'POST' and url == ocr_endpoint)
         portal=bool(portal_enabled and api and bridge_request.get()==url)
         web = web_request_allowed(url, request.method)
-        ok = cloud or embedding or portal or web or (not cloud_endpoint and ((api and portal_enabled) or ollama or reranker))
+        local_dense = False
+        if local_embedding and ollama and request.url.path in {'/api/tags', '/api/embed'}:
+            local_dense = loopback_embedding.get()
+        ok = cloud or embedding or ocr or portal or web or local_dense or (not cloud_endpoint and ((api and portal_enabled) or ollama or reranker))
         record('http:' + request.method, url, ok)
         if not ok:
             raise ModelError('space_egress_denied')

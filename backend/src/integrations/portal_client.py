@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import httpx
 from integrations.llm_client import ModelError
@@ -10,7 +11,7 @@ from integrations.llm_client import ModelError
 class PortalError(RuntimeError):
     def __init__(self, code: str, stage: str | None = None):
         self.code = code if code in {
-            'collector_unavailable', 'portal_unavailable', 'login_required',
+            'collector_unavailable', 'portal_unavailable', 'portal_disabled', 'login_required',
             'portal_access_not_confirmed', 'unverified_destination_blocked',
             'external_destination_blocked', 'destination_scope_denied', 'destination_address_unsafe',
             'destination_dns_changed', 'destination_unverified', 'destination_connect_failed',
@@ -28,6 +29,7 @@ class PortalError(RuntimeError):
             'notice_detail_identity_unconfirmed', 'notice_detail_ambiguous',
             'notice_detail_unrecognized', 'detail_scan_limited', 'detail_title_mismatch',
             'asset_redirect_limit', 'asset_length_unknown', 'asset_size_limit', 'asset_download_is_html',
+            'asset_download_not_image',
         } else 'portal_unavailable'
         self.stage = stage if stage in {
             'identity', 'current_binding', 'page_binding', 'navigation_ready', 'category_candidates',
@@ -44,7 +46,12 @@ class PortalClient:
 
     def call(self, action: str, payload: dict | None = None, *, timeout: float = 900) -> dict:
         import re
-        from security.portal_runtime import bridge_request
+        from security.portal_runtime import bridge_request, configuration
+        runtime_file = os.environ.get('BJUT_RUNTIME_FILE')
+        if runtime_file:
+            runtime = json.loads(Path(runtime_file).read_text('utf-8'))
+            if not configuration(runtime, cloud_mode=runtime.get('generation_mode') == 'cloud')['enabled']:
+                raise PortalError('portal_disabled')
         if not isinstance(action,str) or not re.fullmatch(r'[a-z][a-z0-9-]{0,79}',action):
             raise PortalError('destination_scope_denied')
         grant=bridge_request.set(self.base+'/v1/'+action)

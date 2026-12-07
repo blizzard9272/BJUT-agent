@@ -25,6 +25,15 @@ BASE_URL = 'https://dashscope.aliyuncs.com/api/v1'
 DIMENSIONS = {64, 128, 256, 512, 768, 1024, 1536, 2048}
 
 
+def dense_provider():
+    """Select the evidence route using the same private env file as generation."""
+    local = dotenv_values(ENV_FILE, encoding='utf-8-sig', interpolate=False) if ENV_FILE is not None and ENV_FILE.exists() else {}
+    value = os.environ.get('BJUT_DENSE_PROVIDER', local.get('BJUT_DENSE_PROVIDER') or 'local').strip()
+    if value not in {'local', 'bailian'}:
+        raise EmbeddingError('embedding_provider_invalid')
+    return value
+
+
 class EmbeddingError(ValueError):
     def __init__(self, code):
         self.code = code
@@ -73,7 +82,7 @@ class EmbeddingSettings:
         # Separate providers/regions/roles and preprocessing revisions, never secret values.
         values=['bailian-dense-v1',self.model,self.dimensions,self.region,self.base_url]
         if self.space_id:
-            values.extend(['space',self.space_id,'source_scope',self.source_scope,'chunk-text-v1'])
+            values.extend(['space',self.space_id,'source_scope',self.source_scope,'chunk-text-v2-meeting-redacted'])
         return json.dumps(values,separators=(',',':'))
 
 
@@ -136,7 +145,8 @@ class EmbeddingClient:
         # UTF-8 bytes upper-bound tokens conservatively; never truncate source conditions.
         try:
             from agent.rag_steps import timeout_seconds, response_deadline
-            with httpx.Client(timeout=httpx.Timeout(timeout_seconds(8),connect=min(3,timeout_seconds(8)),write=min(5,timeout_seconds(8)),pool=min(3,timeout_seconds(8))),follow_redirects=False,
+            limit = 60 if text_type == 'document' else 8
+            with httpx.Client(timeout=httpx.Timeout(timeout_seconds(limit),connect=min(3,timeout_seconds(limit)),write=min(5,timeout_seconds(limit)),pool=min(3,timeout_seconds(limit))),follow_redirects=False,
                               trust_env=False,transport=self.transport) as client:
                 if settings.space_id:
                     from security.cloud_embedding import validate_payload
@@ -151,7 +161,7 @@ class EmbeddingClient:
                     raw=bytearray()
                     with response_deadline(response):
                         for part in response.iter_bytes():
-                            timeout_seconds(8)
+                            timeout_seconds(limit)
                             raw.extend(part)
                             if len(raw)>2_000_000:raise EmbeddingError('embedding_invalid_response')
             data=json.loads(raw)

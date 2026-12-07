@@ -10,7 +10,8 @@ import httpx
 from persistence.m62_budget import M62BudgetError, mark_uncertain, reserve_answer, settle_request
 
 MODEL = 'qwen-flash-2025-07-28'
-SUPPORTED_MODELS = frozenset({MODEL, 'qwen3.7-flash-2026-07-15', 'deepseek-v4-pro-0813'})
+SUPPORTED_MODELS = frozenset({MODEL, 'deepseek-v4-pro-0813',
+                              'deepseek-v4.1-flash'})
 BASE_URL = 'https://dashscope.aliyuncs.com/compatible-mode/v1'
 ENV_FILE = Path(os.environ['BJUT_ENV_FILE']) if os.environ.get('BJUT_ENV_FILE') else None
 
@@ -23,7 +24,8 @@ MESSAGES = {
     'model_rate_limited':'云模型限流，请稍后显式重试；没有切换模型或自动重试。',
     'cloud_scope_denied':'云端隔离目标或资料策略不匹配，请核对本机配置。',
     'cloud_material_denied':'当前内容未经本批次外发授权，请求已在发送前拒绝。',
-    'cloud_history_denied':'该会话含非本批次云通道记录，已在发送前拒绝。',
+    'cloud_history_denied':'该会话含从未获云通道授权记录的历史，已在发送前拒绝。',
+    'cloud_history_disabled':'该会话含旧授权批次的历史，本批次未启用历史承接；可另起会话或先在配置中启用历史承接。',
     'cloud_config_mismatch':'云端端点或明确型号与隔离目标配置不一致。',
     'model_calls_disabled':'演示副本尚未启用真实模型调用。本次仅提供检索依据；真实回答效果待另行授权验证。',
     'model_not_configured':'模型尚未配置，请在后端本地配置北京地域百炼密钥后重试。',
@@ -31,6 +33,12 @@ MESSAGES = {
     'model_timeout':'模型响应超时，本次未展示生成答案；可查看检索依据或重试。',
     'model_unavailable':'模型调用失败，请检查后端本地的地域、权限、额度或网络后重试。',
     'invalid_citations':'模型回答格式或引用校验未通过，本次未展示生成答案。',
+    'model_output_truncated':'模型输出未完成，本次未展示不完整的结果。',
+    'model_response_invalid':'模型服务返回结果不完整或格式异常，本次未展示生成答案。',
+    'answer_format_invalid':'模型回答结构不符合约定，本次未展示生成答案，请重试。',
+    'answer_missing_citation':'回答段落缺少可核实引用，本次未展示无法核实的内容。',
+    'answer_unknown_citation':'回答引用了不存在的证据编号，本次未展示无法核实的内容。',
+    'answer_evidence_unverified':'回答所依据的原文定位已失效，本次未展示生成答案。',
     'sources_changed':'依据在处理期间变化或已失效，本次回答已作废，请重新提问。',
     'm62_authorization_required':'M6.2真实调用尚未授权，本次没有发出请求。',
     'm62_budget_exhausted':'M6.2真实调用已达到本批次预算或请求上限。',
@@ -82,9 +90,11 @@ class ModelReply:
 
 
 class BailianClient:
-    def __init__(self, settings: Settings | None = None, transport=None):
+    def __init__(self, settings: Settings | None = None, transport=None, *, timeout_seconds=25, max_tokens=1500):
         self.settings = settings
         self.transport = transport
+        self.timeout_seconds = timeout_seconds
+        self.max_tokens = max_tokens
 
     def generate(self, messages: list[dict]) -> ModelReply:
         from security.data_domains import require_egress
@@ -96,13 +106,16 @@ class BailianClient:
             raise ModelError('model_calls_disabled')
         settings = self.settings or Settings.load()
         settings.validate()
-        max_tokens = 1500
+        max_tokens = self.max_tokens
+        if (type(max_tokens) is not int or not 1 <= max_tokens <= 8192
+                or not isinstance(self.timeout_seconds, (int, float)) or not 1 <= self.timeout_seconds <= 180):
+            raise ModelError('model_config_invalid')
         try:
             reservation = reserve_answer(messages, settings.model, settings.region, max_tokens)
         except M62BudgetError as error:
             raise ModelError(error.code) from None
         try:
-            with httpx.Client(timeout=httpx.Timeout(25, connect=5, write=10, pool=5),
+            with httpx.Client(timeout=httpx.Timeout(self.timeout_seconds, connect=5, write=10, pool=5),
                               follow_redirects=False, trust_env=False, transport=self.transport) as client:
                 require_egress('model')
                 with client.stream('POST', settings.base_url + '/chat/completions',

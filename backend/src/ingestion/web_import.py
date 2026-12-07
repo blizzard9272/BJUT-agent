@@ -27,6 +27,13 @@ from persistence.storage import DocumentConflict, connect, get_document
 MAX_BYTES = 2 * 1024 * 1024
 MAX_REDIRECTS = 3
 PREVIEW_SECONDS = 15 * 60
+# Portal chrome that survives region selection but carries no article fact.
+NOISE_LINE = re.compile(
+    r'^(?:【?[大中小](?:\s+[大中小])*\s*】?$|字号[:：].*$|打印(?:本页|页面)?$|关闭(?:窗口|本页)?$'
+    r'|返回(?:列表|顶部|首页|上页)$|分享到.*$|扫一扫.*$|微信扫一扫.*$'
+    r'|(?:浏览|阅读|点击|访问)次数[:：]?\s*\d*$|访问量[:：]?\s*\d*$'
+    r'|上一条[:：].*$|下一条[:：].*$|上一篇[:：].*$|下一篇[:：].*$'
+    r'|版权所有.*$|技术支持.*$|网站地图$|联系我们$)$')
 
 
 class ImportProblem(ValueError):
@@ -281,8 +288,12 @@ def extract_article(raw: bytes, url: str) -> tuple[DocumentInput, list[str]]:
             return '\n\n' + ' | '.join(cell.get_text(' ', strip=True) for cell in node.find_all(['th', 'td'], recursive=False)) + '\n\n'
         value = ''.join(render(child) for child in node.children)
         return '\n\n' + value + '\n\n' if node.name in {'p','div','section','li','h1','h2','h3','h4','h5','blockquote','table'} else value
-    body = '\n\n'.join('\n'.join(re.sub(r'[ \t\r\xa0]+', ' ', line).strip() for line in block.strip().splitlines())
-                       for block in re.split(r'\n\s*\n', render(content)) if block.strip())
+    def tidy(block):
+        lines = [re.sub(r'[ \t\r\xa0]+', ' ', item).strip() for item in block.strip().splitlines()]
+        return '\n'.join(line for line in lines if line and not NOISE_LINE.match(line))
+
+    body = '\n\n'.join(block for block in (
+        tidy(item) for item in re.split(r'\n\s*\n', render(content)) if item.strip()) if block)
     if len(body) > 100000:
         raise ImportProblem('too_large', '提取正文超过十万字符，请核对文章范围。', 413)
     return DocumentInput(title=title, body=body, url=url, published_at=published), warnings

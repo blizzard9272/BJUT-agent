@@ -1,9 +1,9 @@
 {
-  "BJUT_PYTHON": "D:/SoftwareProjects/BJUT-agent/var/envs/backend-0.1.0-20261104/Scripts/python.exe",
-  "BJUT_SOURCE_ROOT": "D:/SoftwareProjects/BJUT-agent/var/envs/backend-0.1.0-20261104/Lib/site-packages",
+  "BJUT_PYTHON": "D:/SoftwareProjects/BJUT-agent/backend/.venv/Scripts/python.exe",
+  "BJUT_SOURCE_ROOT": "D:/SoftwareProjects/BJUT-agent/backend/src",
   "BJUT_VERSION_FILE": "D:/SoftwareProjects/BJUT-agent/VERSION",
   "BJUT_PROJECT_ROOT": "D:/SoftwareProjects/BJUT-agent",
-  "BJUT_FRONTEND_DIST": "D:/SoftwareProjects/BJUT-agent/var/releases/0.1.0-20261104/frontend-dist",
+  "BJUT_FRONTEND_DIST": "D:/SoftwareProjects/BJUT-agent/frontend/dist",
   "BJUT_COLLECTOR_ROOT": "D:/SoftwareProjects/BJUT-agent/services/portal-collector",
   "BJUT_PARSER_SOURCE_ROOT": "D:/SoftwareProjects/BJUT-agent/services/document-parser",
   "BJUT_DOC_WSL_DISTRIBUTION": "",
@@ -13,7 +13,8 @@
   "BJUT_INFRA_ROOT": "D:/SoftwareProjects/BJUT-agent/var/infra/postgresql",
   "BJUT_COLLECTOR_PORT": "18106",
   "BJUT_PROXY_PORT": "18105",
-  "BJUT_DEV_API_URL": "http://127.0.0.1:55574",
+  "BJUT_DEV_API_URL": "http://127.0.0.1:8094",
+  "BJUT_ENV_FILE": "D:/SoftwareProjects/BJUT-agent/backend/.env",
   "BJUT_PG_BIN": "D:/SoftwareProjects/BJUT-agent/var/tools/postgresql/bin",
   "BJUT_PG_PORT": "55433"
 }

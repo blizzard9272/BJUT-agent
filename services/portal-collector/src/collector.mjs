@@ -12,7 +12,7 @@ import { inspectNoticeListStructure as inspectListStructure, extractNoticeListDa
   recognizedListShape, readableNoticeListShape, safeListDiagnostics, waitForNoticeListStructure }
   from './notice-list-shape.mjs';
 import { PORTAL_HOST, isCampusHost, makeDestination, destinationApproved,
-  readDestinationPolicy } from './destination-policy.mjs';
+  readDestinationPolicy, evaluateCampusImageDestination } from './destination-policy.mjs';
 import { parseConnectHead, proxyResponse } from './proxy-protocol.mjs';
 import { classifyNavigationFailure } from './failure-policy.mjs';
 import { browserNetworkArgs } from './host-resolver-policy.mjs';
@@ -57,6 +57,7 @@ const canonicalCategory = canonicalPortalCategory;
 const approvedDestinations = new Map();
 const legacyOrigins = new Set([PORTAL_HOST]);
 const pendingDestinations = new Map();
+const ephemeralImageDestinations = new Map();
 const categoryActions = new Map();
 const noticeLinks = new Map();
 const noticeMetadata = new Map();
@@ -184,6 +185,21 @@ async function destinationForUrl(parsed) {
   return resolveDestination(parsed.host, parsed.protocol, parsed.port);
 }
 
+async function resolveCampusImageDownload(parsed) {
+  if (!parsed || parsed.protocol !== 'https' || parsed.port !== 443 || !isCampusHost(parsed.host)) {
+    return { candidate: null, approved: false, reason: 'destination_scope_denied' };
+  }
+  let rows;
+  try { rows = await dns.lookup(parsed.host, { all: true, verbatim: true }); }
+  catch { return { candidate: null, approved: false, reason: 'dns_resolution_failed' }; }
+  return evaluateCampusImageDestination({
+    host: parsed.host,
+    protocol: parsed.protocol,
+    port: parsed.port,
+    addresses: rows.map(row => row.address),
+  });
+}
+
 function proxyServer() {
   return net.createServer(client => {
     proxyMetrics.tcp_connections++;
@@ -209,7 +225,13 @@ function proxyServer() {
         return fail(parsed.status, parsed.phrase);
       }
       proxyMetrics.auth_accepted++;
-      const destination = await resolveDestination(parsed.destination.host, parsed.destination.protocol, parsed.destination.port);
+      let destination = await resolveDestination(parsed.destination.host, parsed.destination.protocol, parsed.destination.port);
+      if (!destination.approved && parsed.destination.protocol === 'https' && Number(parsed.destination.port) === 443) {
+        const ephemeral = ephemeralImageDestinations.get(parsed.destination.host);
+        if (ephemeral && ephemeral.refs > 0 && ephemeral.candidate) {
+          destination = { candidate: ephemeral.candidate, approved: true, reason: null };
+        }
+      }
       if (!destination.approved) {
         blockedCount++;
         recordFailure(destination.reason, `https://${parsed.destination.host}/`);
@@ -1423,7 +1445,8 @@ async function readNotice(id) {
     if (item && allowed.approved) attachments.push(item.u.href);
     else rejectedAttachments++;
   }
-  const inlineImages = Number(data.inline_images_not_read) || 0;
+  const hasInventoriedImages = Array.isArray(data.content_assets) && data.content_assets.some(item => item.kind === 'image' || item.kind === 'inline_image');
+  const inlineImages = hasInventoriedImages ? 0 : (Number(data.inline_images_not_read) || 0);
   return { id, title: metadata.title || data.title,
     body: data.body + (inlineImages ? `\n[正文内有 ${inlineImages} 张图片尚未读取；以上文字不包含图片内容。]` : ''), url: safe.u.href,
     category: metadata.category || null, department: data.department,
@@ -1592,15 +1615,56 @@ async function dispatch(action, body = {}) {
     if (!context) return { error: 'browser_disconnected' };
     const parsed = safeUrl(String(body.url || ''));
     if (!parsed) return { error: 'destination_scope_denied' };
-    return withBudget({ requestLimit: 20, delayMs: 1000, deadlineAt: Date.now() + 60000 }, async () => {
-      return boundedAssetDownload({ context, url: parsed.u.href,
-        authorize: async raw => { const safe = safeUrl(raw); return safe ? destinationForUrl(safe) : { approved: false }; },
-        charge: async () => {
-          if (currentBudget.cancelled || Date.now() >= currentBudget.deadlineAt) throw Object.assign(new Error('cancelled'), { code: 'cancelled' });
-          if (++currentBudget.requests > currentBudget.limit) throw Object.assign(new Error('limit'), { code: 'request_limit' });
-          await new Promise(resolve => setTimeout(resolve, currentBudget.delayMs));
+    const maximum = Number.isInteger(body.maximum) && body.maximum >= 1024 && body.maximum <= 32 * 1024 * 1024
+      ? body.maximum : 32 * 1024 * 1024;
+    const requireImage = body.requireImage === true;
+    const delayMs = Number.isInteger(body.delayMs) && body.delayMs >= 250 && body.delayMs <= 10000
+      ? body.delayMs : (requireImage ? 300 : 1000);
+    const blacklist = new Set(Array.isArray(body.blacklistSha256)
+      ? body.blacklistSha256.filter(v => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v)) : []);
+    return withBudget({ requestLimit: 20, delayMs, deadlineAt: Date.now() + 60000 }, async () => {
+      const acquiredHosts = new Set();
+      try {
+        const downloaded = await boundedAssetDownload({ context, url: parsed.u.href,
+          maximum, requireImage,
+          authorize: async raw => {
+            const safe = safeUrl(raw);
+            if (!safe) return { approved: false, reason: 'destination_scope_denied' };
+            if (!requireImage) return destinationForUrl(safe);
+            const decision = await resolveCampusImageDownload(safe);
+            if (decision.approved && decision.candidate) {
+              const host = decision.candidate.host;
+              const entry = ephemeralImageDestinations.get(host) || { refs: 0, candidate: decision.candidate };
+              entry.candidate = decision.candidate;
+              if (!acquiredHosts.has(host)) {
+                entry.refs += 1;
+                acquiredHosts.add(host);
+              }
+              ephemeralImageDestinations.set(host, entry);
+            }
+            return decision;
+          },
+          charge: async () => {
+            if (currentBudget.cancelled || Date.now() >= currentBudget.deadlineAt) throw Object.assign(new Error('cancelled'), { code: 'cancelled' });
+            if (++currentBudget.requests > currentBudget.limit) throw Object.assign(new Error('limit'), { code: 'request_limit' });
+            await new Promise(resolve => setTimeout(resolve, currentBudget.delayMs));
+          }
+        });
+        if (blacklist.size) {
+          const digest = crypto.createHash('sha256').update(Buffer.from(downloaded.bytes, 'base64')).digest('hex');
+          if (blacklist.has(digest)) {
+            return { skipped: true, reason: 'media_blacklisted', sha256: digest };
+          }
         }
-      });
+        return downloaded;
+      } finally {
+        for (const host of acquiredHosts) {
+          const entry = ephemeralImageDestinations.get(host);
+          if (!entry) continue;
+          entry.refs -= 1;
+          if (entry.refs <= 0) ephemeralImageDestinations.delete(host);
+        }
+      }
     });
   }
   if (action === 'asset-discover') {

@@ -29,10 +29,10 @@ export async function conversationRequest(path = '', { method = 'GET', body, sig
   }
 }
 
-export async function runConversationTurn(query, ids, explicitRetry, signal, web = false) {
+export async function runConversationTurn(query, ids, explicitRetry, signal) {
   const response = await fetch('/api/agent/ask', {
     method: 'POST', signal, cache: 'no-store', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ query, thread_id: ids.thread_id, request_id: ids.request_id, explicit_retry: explicitRetry, web: Boolean(web) }),
+    body: JSON.stringify({ query, thread_id: ids.thread_id, request_id: ids.request_id, explicit_retry: explicitRetry }),
   })
   const data = await response.json()
   if (!response.ok) throw new Error(data.detail?.message || '问答服务暂不可用，请稍后重试。')

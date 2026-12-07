@@ -17,6 +17,78 @@ AUDIENCES = {
 COMPETITION = re.compile(r'竞赛|比赛|赛事|大赛')
 CONVERSATIONAL = set('请 请你 请帮 帮我 告诉 我 一下 相关 信息 介绍 概况 概览 总结 主要 内容 可以 参与 参加 哪些 什么 需要 怎么 如何 是否 多少 时候 时间 本科生 学生 通知 报名 要求 方式 详细 全部 完整 奖项 资格 答辩 作品 联系 有什么 有啥 都有 能够 能不能 可不可以 看看 说说 讲讲'.split())
 CONVERSATIONAL.update('还有 其他 其它 别的 有没有 没有 值得 推荐 合适 适合 了解 想想 我想 一些 同类 事项 换一批 再来一批'.split())
+# Audience is one question dimension, not a literal phrase the source must repeat.
+# These labels describe who a notice is for; the matching clause below decides
+# whether a document actually excludes the asker.
+ROLE_WORDS = {
+    'student': ('学生', '本科生', '研究生', '在校生', '同学'),
+    'counselor': ('辅导员', '班主任', '学生工作', '学工'),
+    'teacher': ('教师', '老师', '专任教师'),
+    'staff': ('教职工', '职工', '行政人员', '管理人员'),
+}
+ELIGIBILITY = re.compile(r'(?:仅限|仅限于|限|面向|参加对象|参赛对象|报名对象|参加人员|参赛人员|'
+                         r'报名资格|参赛资格|申请资格|资格要求)[^。；\n]{0,60}')
+# A real scope statement lives in a dedicated section such as 参训对象/参赛对象.
+# A stray phrase like "面向青年学生开展宣传教育" describes a skill, not who may
+# apply, so the section form is what may exclude the asker.
+AUDIENCE_SECTION = re.compile(r'(?:参训对象|参加对象|参赛对象|报名对象|活动对象|参与对象|面向对象|'
+                              r'适用对象|参赛资格|报名资格|参加资格|参加人员|参赛人员|参与人员|'
+                              r'活动范围)[：:\s]*([^。\n]{0,200})')
+EXCLUSIVE = re.compile(r'(?:仅限|仅限于|限)([^。；\n]{0,60})')
+# Portal titles carry the audience in a bracketed prefix, for example
+# 【本科生科技竞赛】 or 【本科/研究生竞赛】. That prefix is the notice's own
+# statement of who it is for, so it counts as an eligibility declaration.
+BRACKET = re.compile(r'【[^】]{1,40}】|\[[^\]]{1,40}\]')
+STAFF_ROLES = {'counselor', 'teacher', 'staff'}
+
+
+def role_labels(text):
+    return {name for name, words in ROLE_WORDS.items() if any(word in text for word in words)}
+
+
+def eligibility_roles(text):
+    """Roles named by the source's own scope section or an exclusive phrase."""
+    found = set()
+    for pattern in (AUDIENCE_SECTION, EXCLUSIVE):
+        for match in pattern.finditer(text):
+            found |= role_labels(match.group(1))
+    return found
+
+
+def declared_roles(text, *, title=False):
+    found = eligibility_roles(text)
+    if title:
+        for segment in BRACKET.findall(text):
+            found |= role_labels(segment)
+    return found
+
+
+def audience_match(query, title, body=''):
+    """True when the source names the group the question is asking about.
+
+    This is a ranking signal, not a permission: a notice that never names the
+    asker stays retrievable and the answer states its literal scope.
+    """
+    want = role_labels(query)
+    if not want:
+        return False
+    return bool(want & (declared_roles(title, title=True) | eligibility_roles(body)))
+
+
+def role_conflict(query, title, body=''):
+    """Only the source's own scope statement can prove it excludes the asker.
+
+    A notice that never states a scope stays eligible (the reader reports the
+    literal text); a section restricted to a disjoint group is excluded.
+    """
+    want = role_labels(query)
+    have = declared_roles(title, title=True) | eligibility_roles(body)
+    if not want or not have:
+        return False
+    if 'staff' in have:
+        # 教职工 is the parent of 辅导员/教师; a staff-wide notice covers them.
+        return False
+    return not (want & have)
 
 
 def today():
@@ -97,6 +169,9 @@ def date_evidence(text, title='', *, as_of=None, published_at=None):
     for paragraph in re.split(r'\n\s*\n',text):
         if not paragraph.strip():continue
         ranges=list(RANGE.finditer(paragraph))
+        date_spans=[match.span() for match in DATE.finditer(paragraph)]
+        ranges=[match for match in ranges if not any(
+            start<=match.start() and match.end()<=end for start,end in date_spans)]
         singles=[m for m in DATE.finditer(paragraph) if not any(r.start()<=m.start()<r.end() for r in ranges)]
         for match in sorted(ranges+singles,key=lambda m:m.start()):
             # "2-3人/3-4年级" and similar numeric requirements are not dates.

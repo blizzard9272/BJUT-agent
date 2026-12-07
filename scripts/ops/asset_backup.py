@@ -28,7 +28,7 @@ def metadata(target):
         if c.exec_driver_sql("SELECT count(*) FROM p33_asset_jobs WHERE status IN ('queued','running','indexing')").scalar():
             raise RuntimeError('asset_backup_requires_idle_jobs')
         return {name:hashlib.sha256(json.dumps([dict(row) for row in c.exec_driver_sql(f'SELECT * FROM {name} ORDER BY 1').mappings()],sort_keys=True,default=str).encode()).hexdigest()
-                for name in ['p33_asset_schema','p33_assets','p33_asset_versions','p33_asset_jobs']}
+                for name in ['p33_asset_schema','p33_assets','p33_asset_versions','p33_asset_jobs','p33_media_blacklist']}
 
 def require_personal(target):
     scope=policy(target) or {}

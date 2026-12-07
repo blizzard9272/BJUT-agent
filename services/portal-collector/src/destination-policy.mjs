@@ -64,6 +64,28 @@ export function makeDestination(value) {
   return { ...payload, destination_id, address_classes: payload.addresses.map(addressClass) };
 }
 
+export function evaluateCampusImageDestination({ host, protocol = 'https', port = 443, addresses = [] } = {}) {
+  const normalizedHost = normalizeCampusHost(host);
+  if (!normalizedHost || String(protocol || '').toLowerCase() !== 'https' || Number(port) !== 443) {
+    return { candidate: null, approved: false, reason: 'destination_scope_denied' };
+  }
+  const uniqueAddresses = [...new Set(
+    (Array.isArray(addresses) ? addresses : [])
+      .map(value => (typeof value === 'string' ? value.trim().toLowerCase() : ''))
+      .filter(Boolean),
+  )];
+  const candidate = makeDestination({
+    host: normalizedHost,
+    protocol: 'https',
+    port: 443,
+    addresses: uniqueAddresses,
+  });
+  if (!candidate) {
+    return { candidate: null, approved: false, reason: 'destination_address_unsafe' };
+  }
+  return { candidate, approved: true, reason: null, ephemeral: true };
+}
+
 export function normalizeApprovedDestination(value) {
   const candidate = makeDestination(value || {});
   if (!candidate || value.destination_id !== candidate.destination_id) return null;

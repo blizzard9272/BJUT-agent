@@ -13,9 +13,9 @@ from retrieval.vector_cache import digest
 from integrations.embedding_client import unit_vector
 from persistence.postgres_vectors import save_vector
 from persistence.postgres_store import Connection
-HOME=Path(os.environ.get('BJUT_INFRA_ROOT',str(ROOT/'work/P1_PostgreSQL')))
+HOME=Path(os.environ.get('BJUT_INFRA_ROOT',str(ROOT/'var/infra/postgresql')))
 RUNTIME=HOME/'runtime'
-PORT=int(os.environ.get('BJUT_PG_PORT','55432'))
+PORT=int(os.environ.get('BJUT_PG_PORT','55433'))
 PG_BIN=Path(os.environ.get('BJUT_PG_BIN',str(RUNTIME/'postgres/bin')))
 
 def write_json(path,value):

@@ -7,6 +7,10 @@ from retrieval.search import init_search_schema, source_fingerprint, paragraphs,
 from documents.pdf_documents import document_pages
 
 def build_index(target):
+    from retrieval.evidence_retrieval import configuration
+    if configuration(target):
+        from retrieval.search import build_index as rebuild
+        return rebuild(target)
     init_search_schema(target)
     with closing(connect(target)) as c:
         try:
@@ -14,18 +18,22 @@ def build_index(target):
                 c.execute("INSERT INTO retrieval_state(id,status) VALUES(1,'building') ON CONFLICT(id) DO UPDATE SET status='building',error=NULL")
             with c:
                 c.execute('BEGIN IMMEDIATE')
-                previous=c.execute('SELECT manifest FROM retrieval_state WHERE id=1').fetchone()
+                previous=c.execute('SELECT manifest,version FROM retrieval_state WHERE id=1').fetchone()
                 old=json.loads(previous['manifest'] or '{}') if previous else {}
                 documents=[dict(row) for row in c.execute('SELECT * FROM documents WHERE enabled=1 ORDER BY id')]
                 existing={row['document_id'] for row in c.execute('SELECT DISTINCT document_id FROM chunks')}
                 manifest={};added=0
                 for document in documents:
                     fingerprint=source_fingerprint(document,target);manifest[str(document['id'])]=fingerprint
-                    if old.get(str(document['id']))==fingerprint and document['id'] in existing:continue
+                    if (previous and previous['version']==VERSION and old.get(str(document['id']))==fingerprint
+                            and document['id'] in existing):continue
                     c.execute('DELETE FROM chunks WHERE document_id=?',(document['id'],))
                     pages=document_pages(document)
+                    from ingestion.notice_cleaning import for_document, save_projection
+                    cleaning=for_document(document) if document['source_kind']=='web' else None
+                    if cleaning is not None:save_projection(target,document,cleaning)
                     for page in pages if pages is not None else [{'body':document['body'],'page_number':None}]:
-                        for body,locator,context,terms in paragraphs(page['body'],allow_latin=document['source_kind']=='file'):
+                        for body,locator,context,terms in paragraphs(page['body'],allow_latin=document['source_kind']=='file',cleaning=cleaning):
                             if not terms:continue
                             number=page['page_number']
                             if number is not None:locator=f'第{number}页；'+locator

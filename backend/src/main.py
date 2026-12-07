@@ -13,9 +13,18 @@ def create_app():
     build=json.loads((paths.frontend/'build-info.json').read_text('utf-8'))
     if build.get('version')!=version:
         raise RuntimeError('frontend_product_version_mismatch')
-    os.environ['BJUT_EMBEDDING_ENABLED'] = 'false'
+    from integrations.embedding_client import dense_provider
+    selected_dense_provider = dense_provider()
+    if selected_dense_provider == 'local':
+        os.environ['BJUT_EMBEDDING_ENABLED'] = 'false'
 
     runtime = paths.runtime
+    evidence_retrieval = runtime.get('evidence_retrieval')
+    if evidence_retrieval and evidence_retrieval.get('dense_provider'):
+        if selected_dense_provider != evidence_retrieval['dense_provider']:
+            raise RuntimeError('dense_provider_configuration_mismatch')
+    if runtime.get('local_inference_allowed') is False and (selected_dense_provider != 'bailian' or runtime.get('generation_mode') != 'cloud'):
+        raise RuntimeError('local_inference_disabled')
     budget_run_id = runtime.get('rag_budget_run_id')
     if not isinstance(budget_run_id, str) or not budget_run_id.startswith('P33-'):
         raise RuntimeError('personal_budget_run_missing')
@@ -45,7 +54,9 @@ def create_app():
     install_network_guard(run_dir / 'network.jsonl', database_port=url.port or 5432, collector_port=collector_ports()[0],
         cloud_endpoint=cloud_settings.base_url if cloud_mode else None,
         embedding_endpoint=(cloud['embedding']['base_url']+'/services/embeddings/text-embedding/text-embedding'
-                            if cloud and cloud.get('embedding') else None),portal_enabled=portal_access['enabled'])
+                            if cloud and cloud.get('embedding') else None),
+        ocr_endpoint=(cloud['ocr']['base_url']+'/chat/completions' if cloud and cloud.get('ocr') else None),portal_enabled=portal_access['enabled'],
+        local_embedding=bool(evidence_retrieval) and selected_dense_provider == 'local')
 
     from agent.personal_graph import install as install_personal_graph, bind_service
     install_personal_graph()
@@ -57,10 +68,12 @@ def create_app():
     service = PersonalService(paths.state, target)
     bind_service(service)
     runtime_info = {'release': version, 'version':version, 'frontend_version':build['version'], 'local_model_only': True,
-                    'attachment_management': {'schema_version': 2, 'versioned_originals': True,
+                    'attachment_management': {'schema_version': 3, 'versioned_originals': True,
                         'parent_notice_binding': True, 'positioned_citations': True, 'inline_images': True,
-                        'formats': ['pdf','doc','docx','xls','xlsx','jpg','jpeg','png','html_table','txt','md'],
+                        'article_media': True,
+                        'formats': ['pdf','doc','docx','xls','xlsx','jpg','jpeg','png','webp','gif','html_table','txt','md'],
                         'ocr': 'local_cpu', 'maximum_original_bytes': 33554432, 'maximum_parse_bytes': 5242880,
+                        'maximum_media_image_bytes': 5242880,
                         'destination_approval': 'explicit_exact_destination'},
                     'processing_management': {'version': 1, 'historical_backfill': True, 'recovery': 'single_bounded_task'},
                     'conversation_management': {'version': 2, 'history': 'postgresql',
@@ -79,6 +92,12 @@ def create_app():
                         'generation_schema': 'bounded-citations-v1'}}
     runtime_info['portal_access']=portal_access
     runtime_info['portal_collection_enabled']=portal_access['enabled']
+    if runtime.get('ocr', {}).get('provider') == 'bailian':
+        from integrations.cloud_ocr import configuration as ocr_configuration
+        ocr_policy = ocr_configuration(target)['ocr']
+        if runtime['ocr']['model'] != ocr_policy['model']:
+            raise RuntimeError('ocr_provider_configuration_mismatch')
+        runtime_info['attachment_management'].update(ocr='cloud', ocr_provider='bailian', ocr_model=runtime['ocr']['model'])
     app = shared_app(target, frontend_dist=paths.frontend, runtime_info=runtime_info)
     if cloud_mode:
         runtime_info.update(generation_mode='cloud', model=cloud_settings.model, local_model_only=False,
@@ -95,6 +114,24 @@ def create_app():
             runtime_info.update(embedding_provider_calls=True,cloud_batch_id=cloud['batch_id'])
             runtime_info['retrieval_pipeline'].update(version='cloud-hybrid-v1',embedding=cloud['embedding']['model'],
                 embedding_dimensions=cloud['embedding']['dimensions'],retrieval_mode=cloud.get('retrieval_mode','hybrid'))
+        if evidence_retrieval:
+            from agent.rag_agent import _model_output_limit
+            from retrieval.evidence_retrieval import VERSION as RETRIEVAL_VERSION, retrieval_parameters
+            limits = retrieval_parameters(evidence_retrieval)
+            runtime_info.update(embedding_provider_calls=selected_dense_provider == 'bailian')
+            runtime_info['retrieval_pipeline'].update(version=RETRIEVAL_VERSION,
+                embedding='text-embedding-v4' if selected_dense_provider == 'bailian' else 'qwen3-embedding:0.6b',
+                embedding_provider=selected_dense_provider,
+                embedding_dimensions=1024, bm25_top_k=limits['bm25_top_k'], dense_top_k=limits['dense_top_k'], fused_top_k=limits['rrf_top_k'],
+                fusion='rrf_chunk', rrf_constant=limits['rrf_constant'], weights={'bm25': 1, 'dense': 1},
+                dense_score_threshold=None, reranker=None, retrieval_mode='hybrid_if_verified',
+                parent_read='item_scoped_original_spans', answer_context_tokens=evidence_retrieval.get('context_tokens'),
+                max_output_tokens=_model_output_limit('answer'))
+        runtime_info['local_inference_allowed'] = runtime.get('local_inference_allowed', True)
+        if runtime.get('retrieval_evaluation_baseline'):
+            runtime_info['retrieval_evaluation_baseline'] = runtime['retrieval_evaluation_baseline']
+        if runtime.get('retrieval_production_validation'):
+            runtime_info['retrieval_production_validation'] = runtime['retrieval_production_validation']
     app.version=version
     if cloud_mode:
         from fastapi import Header, HTTPException
@@ -124,13 +161,6 @@ def create_app():
             self.application = application
 
         async def __call__(self, scope, receive, send):
-            if cloud_mode and not portal_access['enabled'] and scope['type'] == 'http':
-                path = scope.get('path', '')
-                # This batch is a fixed, reviewed corpus; no capture/import/consent writes.
-                permitted_write = path in {'/api/agent/ask', '/api/agent/requests', '/api/p33/conversations/requests', '/api/p33/control/shutdown'}
-                if scope['method'] not in {'GET','HEAD','OPTIONS'} and not permitted_write and not path.startswith('/api/p33/conversations/'):
-                    from starlette.responses import JSONResponse
-                    return await JSONResponse({'detail':{'code':'cloud_scope_denied','message':'隔离云试用仅允许本批次资料问答。'}},status_code=403)(scope,receive,send)
             async def secure_send(message):
                 if scope['type'] == 'http' and message['type'] == 'http.response.start':
                     headers = list(message.get('headers', []))

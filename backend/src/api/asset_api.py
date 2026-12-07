@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 from urllib.parse import quote
 
+from typing import Literal
 from fastapi import APIRouter,HTTPException,Request,Header,Query
 from fastapi.responses import Response
 from pydantic import BaseModel,ConfigDict,Field
@@ -18,6 +19,13 @@ from integrations.portal_client import PortalError
 class Approval(BaseModel):
     model_config=ConfigDict(extra='forbid')
     destination_id: str=Field(pattern=r'^[a-f0-9]{64}$')
+
+
+class MediaUpdate(BaseModel):
+    model_config=ConfigDict(extra='forbid')
+    bound_segment_indices: list[int] | None = Field(default=None,max_length=50)
+    manual_description: str | None = Field(default=None,max_length=1000)
+    review_status: Literal['pending','approved'] | None = None
 
 
 def install_read_guard(app,assets):
@@ -50,8 +58,9 @@ def make_router(assets):
     def problem(error):
         code=error.code if isinstance(error,PortalError) else str(error)
         if not re.fullmatch(r'[a-z_]{3,90}',code):code='asset_operation_failed'
-        status=404 if code in {'asset_not_found','asset_job_not_found','asset_block_not_found'} else 409
+        status=404 if code in {'asset_not_found','asset_job_not_found','asset_block_not_found','asset_preview_unavailable','asset_deleted'} else 409
         if code in {'asset_parent_unavailable','asset_parent_not_portal'}:status=404
+        if code in {'media_sha256_invalid','media_review_status_invalid'}:status=422
         if code=='asset_size_limit':status=413
         if code in {'asset_runtime_missing','asset_schema_missing'}:status=503
         message=ERRORS.get(code,{
@@ -68,6 +77,11 @@ def make_router(assets):
         if not fingerprint or fingerprint!=current['content_fingerprint']:
             raise ValueError('asset_parent_changed')
         return current
+
+    def frozen_parent_for_asset(asset_id,fingerprint):
+        asset=store.get(assets.target,asset_id)
+        if not asset:raise ValueError('asset_not_found')
+        return frozen_parent(asset['parent_document_id'],fingerprint)
 
     @router.get('/documents/{document_id}/assets')
     def listing(document_id:int):
@@ -212,5 +226,79 @@ def make_router(assets):
             return Response(output.getvalue(),media_type='application/pdf',headers={'Cache-Control':'no-store',
                 'Content-Disposition':'inline; filename="asset-page.pdf"','X-PDF-Physical-Page':str(page_number),'X-Content-Type-Options':'nosniff'})
         except (ValueError,PortalError,OSError) as error:raise problem(error)
+
+    @router.get('/assets/{asset_id}/media')
+    def media_preview(asset_id:str,version_id:str|None=Query(default=None)):
+        try:
+            raw,mime,thumb_sha=assets.media_preview(asset_id,version_id)
+            return Response(raw,media_type=mime,headers={
+                'Cache-Control':'no-store',
+                'X-Content-Type-Options':'nosniff',
+                'ETag':f'"{thumb_sha}"',
+            })
+        except (ValueError,PortalError,OSError) as error:raise problem(error)
+
+    @router.get('/documents/{document_id}/media')
+    def document_media(document_id:int):
+        try:return assets.document_media(document_id)
+        except (ValueError,PortalError) as error:raise problem(error)
+
+    @router.patch('/assets/{asset_id}/media')
+    def update_media(asset_id:str,payload:MediaUpdate,x_parent_fingerprint:str|None=Header(default=None)):
+        try:
+            parent=frozen_parent_for_asset(asset_id,x_parent_fingerprint)
+            return assets.update_media(
+                asset_id,
+                expected_parent=parent['content_fingerprint'],
+                bound_segment_indices=payload.bound_segment_indices,
+                manual_description=payload.manual_description,
+                review_status=payload.review_status,
+            )
+        except (ValueError,PortalError) as error:raise problem(error)
+
+    @router.post('/documents/{document_id}/media/mark-reviewed')
+    def mark_media_reviewed(document_id:int,x_parent_fingerprint:str|None=Header(default=None)):
+        try:
+            parent=frozen_parent(document_id,x_parent_fingerprint)
+            return assets.mark_media_reviewed(document_id,expected_parent=parent['content_fingerprint'])
+        except (ValueError,PortalError) as error:raise problem(error)
+
+    @router.delete('/assets/{asset_id}/media')
+    def delete_media(asset_id:str,blacklist_duplicate:bool=Query(default=False),
+                     reason:str=Query(default='duplicate_junk',max_length=64),
+                     x_parent_fingerprint:str|None=Header(default=None)):
+        try:
+            parent=frozen_parent_for_asset(asset_id,x_parent_fingerprint)
+            return assets.delete_media(
+                asset_id,
+                expected_parent=parent['content_fingerprint'],
+                blacklist_duplicate=blacklist_duplicate,
+                reason=reason,
+            )
+        except (ValueError,PortalError) as error:raise problem(error)
+
+    @router.post('/assets/{asset_id}/media/fetch')
+    def fetch_media(asset_id:str,x_parent_fingerprint:str|None=Header(default=None)):
+        try:
+            parent=frozen_parent_for_asset(asset_id,x_parent_fingerprint)
+            return assets.fetch_media(asset_id,expected_parent=parent['content_fingerprint'])
+        except (ValueError,PortalError) as error:raise problem(error)
+
+    @router.post('/assets/{asset_id}/ocr',status_code=202)
+    def trigger_ocr(asset_id:str,x_parent_fingerprint:str|None=Header(default=None)):
+        try:
+            parent=frozen_parent_for_asset(asset_id,x_parent_fingerprint)
+            return assets.trigger_ocr(asset_id,expected_parent=parent['content_fingerprint'])
+        except (ValueError,PortalError) as error:raise problem(error)
+
+    @router.get('/media-blacklist')
+    def media_blacklist():
+        try:return {'items':assets.list_media_blacklist()}
+        except (ValueError,PortalError) as error:raise problem(error)
+
+    @router.delete('/media-blacklist/{sha256}')
+    def delete_media_blacklist(sha256:str):
+        try:return assets.remove_media_blacklist(sha256)
+        except (ValueError,PortalError) as error:raise problem(error)
 
     return router

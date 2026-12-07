@@ -24,7 +24,48 @@ from integrations.embedding_client import EmbeddingClient, EmbeddingError
 from retrieval.vector_cache import semantic_scores, sync_index
 from security.data_domains import DomainDenied
 
-VERSION = 'paragraph-jieba0421-bm25plus-v2'
+VERSION = 'paragraph-jieba0421-bm25plus-v7-notice-cleaning'
+# Experiment switches, read at call time. Defaults are the shipped behaviour; the
+# stage-5 harness flips them to measure each production-only heuristic separately.
+HARD_FILTERS = True
+COVERAGE_RATIO = 0.5
+# Off by default: on the frozen 84-case set the curated synonyms changed 6 production
+# outputs and lost one rule hit (stage5/arms.json), so they stay available for a future
+# evaluation but are not part of the shipped ranking.
+SYNONYMS_ENABLED = False
+# Curated Chinese paraphrases for the questions this domain actually receives. Only
+# terms already present in the corpus vocabulary are added to scoring, so a synonym
+# can never invent evidence or relax the coverage gate.
+SYNONYM_MAP = {
+    '建校': ('创建', '成立于', '建院', '创办'),
+    '创建': ('建校', '成立于', '创办'),
+    '咨询电话': ('联系电话', '电话号码', '电话'),
+    '联系电话': ('咨询电话', '电话'),
+    '电话': ('咨询电话', '联系电话'),
+    '开放时间': ('开馆时间', '服务时间', '开放'),
+    '服务时间': ('开放时间', '开馆时间'),
+    '借书': ('借阅', '外借'),
+    '借阅': ('借书', '外借'),
+    '册数': ('借书册数',),
+    '工作经验': ('工作年限', '从业年限'),
+    '工作年限': ('工作经验', '从业年限'),
+    '学费': ('收费标准', '收费'),
+    '收费': ('收费标准', '学费'),
+    '住宿': ('宿舍', '公寓'),
+    '报考点': ('报名点', '考点', '报考点代码'),
+    '推免': ('推荐免试',),
+    '学制': ('修业年限', '学习年限'),
+    '初试': ('笔试',),
+    '复试': ('面试',),
+    '复试线': ('复试分数线', '复试基本分数线'),
+}
+# Stage-6 controlled relaxation. Only evidence-shape guards may be relaxed, and only
+# when the strict pass finds nothing (or the question asks for a checkable attribute);
+# identity guards (year, audience, code, scope, 1105, full/part-time) are never relaxed.
+RELAX_ON_EMPTY = False
+RELAX_ATTRIBUTE = False
+RELAXABLE_REASONS = frozenset({'evidence_facet', 'enrollment_time_window', 'part_time'})
+ATTRIBUTE_QUERY = re.compile(r'电话|联系电话|咨询|几点|时间|地址|在哪|多少|金额|费用|学费|价格|编号|代码|邮编|邮箱')
 STOP = set('的 了 和 与 及 在 是 有 吗 呢 啊 我 你 请 请问 想 了解 什么 哪些 哪里 哪儿 如何 怎么 是否 可以 需要 能 多少 时候 什么时候 这个 那个 学校 北工大 北京工业大学 人 人员 有关 关于 相关 信息 资料 一下 区别 不同'.split())
 tokenizer = jieba.Tokenizer()
 import tempfile
@@ -38,11 +79,27 @@ class IndexUnavailable(ValueError):
     pass
 
 
+DIGIT_RUN = re.compile(r'\d+(?:\.\d+)?')
+FULLWIDTH_DIGITS = str.maketrans('０１２３４５６７８９', '0123456789')
+# One-digit values ("1个", "3年") are common words in Chinese; keeping them as terms
+# added noise and cost rank on the frozen set (see stage4/numeric-variants.json),
+# so only 2+ digit numbers (years, codes, phone numbers, decimals) are indexed.
+MIN_NUMBER_DIGITS = 2
+
+
 def tokens(text: str) -> list[str]:
+    text = text.lower().translate(FULLWIDTH_DIGITS)
     with token_lock:
-        result = tokenizer.lcut(text.lower(), HMM=False)
-    return [t for t in result if len(t) > 1 and re.fullmatch(r'[a-z0-9\u4e00-\u9fff]+', t)
-            and t not in STOP and (not t.isdigit() or t == '1105')]
+        result = tokenizer.lcut(text, HMM=False)
+    kept = [t for t in result if (len(t) > 1 or (t.isdigit()
+                                                  and len(t) >= MIN_NUMBER_DIGITS))
+            and re.fullmatch(r'[a-z0-9\u4e00-\u9fff]+', t) and t not in STOP]
+    # jieba splits "010-67391819" into fragments and dropped the number itself,
+    # so phone numbers, years and codes could not be matched by their digits.
+    for number in DIGIT_RUN.findall(text):
+        if len(number.replace('.', '')) >= MIN_NUMBER_DIGITS and number not in kept:
+            kept.append(number)
+    return kept
 
 
 def init_search_schema(db_path: Path = DEFAULT_DB_PATH) -> None:
@@ -77,37 +134,179 @@ def source_fingerprint(document: dict, db_path: Path = DEFAULT_DB_PATH) -> str:
     return fingerprint
 
 
-def paragraphs(body: str, *, allow_latin=False):
-    section, parent, parent_number = '', '', 0
-    parts = re.split(r'\n\s*\n', body)
+MAX_CHUNK_CHARS = 800
+SHORT_PARAGRAPH_CHARS = 12
+ATTACHMENT_LINE = re.compile(r'附件[：:]?.*\((?:https?://[^)]*)\)', re.I)
+# Portal attachment widget ("- 附件【 [xxx.docx](download.jsp…)"): chrome, not prose.
+ATTACHMENT_WIDGET = re.compile(r'^[-—–•·*\s]*附件\s*【')
+CHAPTER_HEADING = re.compile(r'^第[一二三四五六七八九十百零〇0-9]{1,6}[章节]')
+CLAUSE_HEADING = re.compile(r'^(第[一二三四五六七八九十百零〇0-9]{1,6}条)')
+SENTENCE_BREAK = re.compile(r'(?<=[。！？；!?;])')
+LIST_ITEM = re.compile(r'^\s*(?:\d{1,2}[.、．]|[（(]\s*\d{1,2}\s*[)）]|[①②③④⑤⑥⑦⑧⑨⑩])\s*')
+LEAD_IN_END = re.compile(r'[：:]\s*$')
+# Structure links attach the table header / list lead-in to a following row or item as
+# its context. The link text is a verbatim slice of the same document; the locator says
+# where that slice lives, so a reader can trace the chunk back to the original body.
+STRUCTURE_LINKS = True
+
+
+def _table_cells(text: str):
+    if '|' not in text:
+        return []
+    cells = [cell.strip() for cell in text.split('|')]
+    return cells if len(cells) >= 2 and all(cells) else []
+
+
+def _is_table_header(text: str) -> bool:
+    cells = _table_cells(text)
+    return bool(cells) and not any(re.search(r'\d', cell) for cell in cells) and all(len(c) <= 20 for c in cells)
+
+
+def _part_spans(body: str):
+    """Blank-line parts with exact offsets, so a merged chunk is always a substring."""
+    bounds = [0] + [match.end() for match in re.finditer(r'\n\s*\n', body)] + [len(body)]
+    spans = []
+    for index in range(len(bounds) - 1):
+        raw = body[bounds[index]:bounds[index + 1]]
+        text = raw.strip()
+        if not text:
+            continue
+        start = bounds[index] + len(raw) - len(raw.lstrip())
+        spans.append((index + 1, start, start + len(text), text))
+    return spans
+
+
+def _split_long(text: str, limit: int = MAX_CHUNK_CHARS) -> list[str]:
+    """Cut an over-long paragraph on sentence boundaries; hard-cut only a runaway sentence."""
+    pieces, current = [], ''
+    for sentence in SENTENCE_BREAK.split(text):
+        if current and len(current) + len(sentence) > limit:
+            pieces.append(current)
+            current = sentence
+        else:
+            current += sentence
+    if current:
+        pieces.append(current)
+    result = []
+    for piece in pieces:
+        while len(piece) > limit:
+            result.append(piece[:limit])
+            piece = piece[limit:]
+        if piece.strip():
+            result.append(piece)
+    return result
+
+
+def paragraphs(body: str, *, allow_latin=False, cleaning=None):
+    section, parent, parent_number, clause = '', '', 0, ''
+    table_header, table_header_number = '', 0
+    list_head, list_head_number = '', 0
+    spans = list(cleaning.spans()) if cleaning is not None else _part_spans(body)
+    can_join = cleaning.can_join if cleaning is not None else lambda start, end: True
     position = 0
-    while position < len(parts):
-        number = position + 1
-        paragraph = parts[position]
+    while position < len(spans):
+        number, start, end, paragraph = spans[position]
         position += 1
-        paragraph = paragraph.strip()
-        if not paragraph:
-            continue
         if re.match(r'^[一二三四五六七八九十]+、', paragraph) and len(paragraph) < 40:
-            section = paragraph
-            parent, parent_number = '', 0
+            section, parent, parent_number = paragraph[:60], '', 0
+            table_header, list_head = '', ''
             continue
-        if re.match(r'^（[一二三四五六七八九十]+）',paragraph):
+        if CHAPTER_HEADING.match(paragraph) and len(paragraph) < 40:
+            section, parent, parent_number = paragraph[:60], '', 0
+            table_header, list_head = '', ''
+            continue
+        matched = CLAUSE_HEADING.match(paragraph)
+        if matched:
+            clause = matched[1]
+            if (paragraph.strip() == clause and position < len(spans)
+                    and can_join(start, spans[position][2])):
+                # A bare "第X条" heading belongs with the text that follows it.
+                end = spans[position][2]
+                paragraph = body[start:end]
+                position += 1
+        cells = _table_cells(paragraph) if STRUCTURE_LINKS else []
+        if cells:
+            # A header row opens (or re-opens) a table; data rows keep pointing at it.
+            if _is_table_header(paragraph):
+                table_header, table_header_number = paragraph, number
+        elif STRUCTURE_LINKS and table_header:
+            table_header, table_header_number = '', 0
+        if re.match(r'^（[一二三四五六七八九十]+）', paragraph):
             parent, parent_number = paragraph, number
         context = parent if parent_number and parent_number != number else ''
         # Keep a condition introduction with its immediately following circled clauses.
-        if re.search(r'(?:下列|以下)条件(?:之一)?[：:]$',paragraph):
-            while position < len(parts) and re.match(r'^[①②③④⑤⑥⑦⑧⑨⑩]',parts[position].strip()):
-                paragraph += '\n\n' + parts[position].strip()
+        if re.search(r'(?:下列|以下)条件(?:之一)?[：:]$', paragraph):
+            while (position < len(spans) and can_join(start, spans[position][2])
+                   and re.match(r'^[①②③④⑤⑥⑦⑧⑨⑩]', spans[position][3])):
+                end = spans[position][2]
+                paragraph = body[start:end]
                 position += 1
-        if paragraph.startswith('[原文图片') or re.fullmatch(r'附件.*\.(?:pdf|docx?)\s*\(https?://.*\)', paragraph, re.I):
+        if (paragraph.startswith('[原文图片') or ATTACHMENT_LINE.fullmatch(paragraph)
+                or ATTACHMENT_WIDGET.match(paragraph)):
             continue
-        if not re.search(r'[\u4e00-\u9fff]', paragraph) and not (allow_latin and re.search(r'[a-zA-Z]{2,}',paragraph)):
+        # Short fragments ("特此通知。", orphan numbering) join the next real paragraph.
+        while (position < len(spans) and len(paragraph) < SHORT_PARAGRAPH_CHARS
+               and can_join(start, spans[position][2])
+               and not cells
+               and not re.match(r'^[一二三四五六七八九十]+、', spans[position][3])
+               and not spans[position][3].startswith('[原文图片')
+               and not ATTACHMENT_LINE.fullmatch(spans[position][3])
+               and not ATTACHMENT_WIDGET.match(spans[position][3])):
+            end = spans[position][2]
+            paragraph = body[start:end]
+            position += 1
+        if STRUCTURE_LINKS:
+            # A short title such as "图书借阅权限表" is merged into the header row above;
+            # re-read the merged part so the header is still registered for its data rows.
+            cells = _table_cells(paragraph)
+            if cells and _is_table_header(paragraph):
+                table_header = paragraph.split('\n\n')[-1].strip()
+                table_header_number = number
+        if not re.search(r'[\u4e00-\u9fff]', paragraph) and not (allow_latin and re.search(r'[a-zA-Z]{2,}', paragraph)):
             continue
-        locator = f'正文第{number}段' + (f'至第{position}段' if position > number else '') + (f'；{section}' if section else '')
+        structure_context, structure_label = '', ''
+        if STRUCTURE_LINKS and not cells and list_head and LIST_ITEM.match(paragraph):
+            # A numbered item separated from its lead-in ("续借方式如下：") can still be
+            # read only together with it, so the lead-in becomes the item's context.
+            structure_context = f'清单头：{list_head}'
+            structure_label = f'；清单头第{list_head_number}段'
+        elif STRUCTURE_LINKS and cells and table_header and paragraph != table_header:
+            structure_context = f'表头：{table_header}'
+            structure_label = f'；表头第{table_header_number}段'
+        if structure_context and structure_context.split('：', 1)[-1] in context:
+            # The lead-in is already the parent paragraph; do not repeat it.
+            structure_context, structure_label = '', ''
+        full_context = '；'.join(part for part in (context, structure_context) if part)
+        last_number = spans[position - 1][0]
+        locator = f'正文第{number}段' + (f'至第{last_number}段' if last_number > number else '')
+        if section:
+            locator += f'；{section}'
+        if clause:
+            locator += f'；{clause}'
+        locator += structure_label
         if context:
             locator += f'；所属上文第{parent_number}段'
-        yield paragraph, locator, context, tokens(paragraph + ' ' + section + ' ' + context)
+        pieces = _split_long(paragraph)
+        previous = ''
+        for index, piece in enumerate(pieces, 1):
+            piece_locator = locator + (f'（第{index}部分）' if len(pieces) > 1 else '')
+            piece_context = full_context
+            if index > 1 and previous:
+                tail = f'上文：{previous[-60:]}'
+                piece_context = f'{full_context}；{tail}' if full_context else tail
+            piece_terms = tokens(piece + ' ' + section + ' ' + clause + ' ' + piece_context)
+            # Cleaning can isolate a necessary short name previously joined to
+            # the signature. Keep it indexable even when jieba emits single chars.
+            if (cleaning is not None and not piece_terms
+                    and re.fullmatch(r'[\u4e00-\u9fff· ]{2,12}', piece)
+                    and len(piece.replace(' ', '')) >= 2):
+                piece_terms = [piece.replace(' ', '')]
+            yield piece, piece_locator, piece_context, piece_terms
+            previous = piece
+        if STRUCTURE_LINKS and not cells and LEAD_IN_END.search(paragraph) and len(paragraph) <= 80:
+            list_head, list_head_number = paragraph, number
+        elif STRUCTURE_LINKS and not cells and len(paragraph) > 120:
+            list_head, list_head_number = '', 0
 
 
 def chunk_checksum(rows) -> str:
@@ -118,7 +317,45 @@ def chunk_checksum(rows) -> str:
     return sha256(json.dumps(payload, ensure_ascii=False, separators=(',',':')).encode('utf-8')).hexdigest()
 
 
+def eligible_documents(connection, *, metadata_only=False):
+    fields = 'id,enabled,content_fingerprint' if metadata_only else '*'
+    documents = {row['id']: dict(row) for row in connection.execute(
+        f'SELECT {fields} FROM documents WHERE enabled=1 ORDER BY id')}
+    tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    revisions = dict(connection.execute('SELECT document_id,revision FROM document_status_state')) if 'document_status_state' in tables else {}
+    for document in documents.values():
+        document['status_revision'] = revisions.get(document['id'], 0)
+    if {'p33_assets', 'p33_asset_versions'} <= tables:
+        versions = connection.execute('''SELECT v.child_document_id,v.id,v.status,v.parent_fingerprint,
+            v.parent_status_revision,a.current_version,a.parent_document_id,
+            a.parent_fingerprint AS asset_parent_fingerprint
+            FROM p33_asset_versions v JOIN p33_assets a ON a.id=v.asset_id
+            WHERE v.child_document_id IS NOT NULL''').fetchall()
+        for row in versions:
+            parent = documents.get(row['parent_document_id'])
+            if (row['id'] != row['current_version'] or row['status'] not in {'ready', 'partial'}
+                    or not parent or parent['content_fingerprint'] != row['parent_fingerprint']
+                    or parent['content_fingerprint'] != row['asset_parent_fingerprint']
+                    or parent['status_revision'] != row['parent_status_revision']):
+                documents.pop(row['child_document_id'], None)
+    return documents
+
+
 def build_index(db_path: Path = DEFAULT_DB_PATH, *, embedding_client=None) -> dict:
+    from retrieval.index_maintenance import maintenance_lock, write_status
+    from retrieval.evidence_retrieval import configuration
+    with maintenance_lock(db_path):
+        if configuration(db_path):
+            write_status(db_path, status='building', phase='bm25')
+        try:
+            return _build_index(db_path, embedding_client=embedding_client)
+        except Exception:
+            if configuration(db_path):
+                write_status(db_path, status='degraded', reason='bm25_index_failed')
+            raise
+
+
+def _build_index(db_path: Path = DEFAULT_DB_PATH, *, embedding_client=None) -> dict:
     init_search_schema(db_path)
     with closing(connect(db_path)) as c:
         try:
@@ -127,7 +364,7 @@ def build_index(db_path: Path = DEFAULT_DB_PATH, *, embedding_client=None) -> di
             # Rows and ready state commit together; failure retains old chunks but blocks use.
             with c:
                 c.execute('BEGIN IMMEDIATE')
-                documents = [dict(r) for r in c.execute("SELECT * FROM documents WHERE enabled=1 ORDER BY id")]
+                documents = list(eligible_documents(c).values())
                 chunk_fields=('document_id','body','locator','context','document_fingerprint','tokens_json','page_number')
                 existing={}
                 old_rows=c.execute('SELECT * FROM chunks ORDER BY id').fetchall()
@@ -139,8 +376,11 @@ def build_index(db_path: Path = DEFAULT_DB_PATH, *, embedding_client=None) -> di
                     manifest[str(document['id'])] = fingerprint
                     pages = document_pages(document)
                     units = pages if pages is not None else [{'body':document['body'],'page_number':None}]
+                    from ingestion.notice_cleaning import for_document, save_projection
+                    cleaning = for_document(document) if document['source_kind'] == 'web' else None
+                    if cleaning is not None:save_projection(db_path, document, cleaning)
                     for unit in units:
-                        for body, locator, context, terms in paragraphs(unit['body'],allow_latin=document['source_kind']=='file'):
+                        for body, locator, context, terms in paragraphs(unit['body'],allow_latin=document['source_kind']=='file',cleaning=cleaning):
                             if terms:
                                 number=unit['page_number']
                                 if number is not None:locator=f'第{number}页；'+locator
@@ -171,6 +411,13 @@ def build_index(db_path: Path = DEFAULT_DB_PATH, *, embedding_client=None) -> di
 
 
 def prepare_embeddings(db_path: Path = DEFAULT_DB_PATH, client=None) -> dict:
+    from retrieval.evidence_retrieval import configuration, prepare_index
+    if configuration(db_path):
+        try:
+            return prepare_index(db_path)
+        except Exception as error:
+            reason = str(error) if re.fullmatch(r'dense_[a-z_]+', str(error)) else 'dense_update_failed'
+            return {'status': 'degraded', 'reason': reason}
     state, documents, rows, _ = load_snapshot(db_path)
     try:
         return sync_index(db_path,rows,documents,state['checksum'],client)
@@ -198,7 +445,7 @@ def normalize_query(query: str) -> str:
     return query
 
 
-def _load_snapshot(db_path, *, validate_documents=True, include_corpus=True):
+def _load_snapshot(db_path, *, validate_documents=True, include_corpus=True, validate_scope=False):
     """Shared local validity check; revalidation never embeds or re-ranks a question."""
     try:
         with closing(connect(db_path)) as c:
@@ -207,7 +454,7 @@ def _load_snapshot(db_path, *, validate_documents=True, include_corpus=True):
             if state is None or state['status'] != 'ready' or state['version'] != VERSION:
                 raise IndexUnavailable('检索索引未就绪或上次重建失败，请先执行索引准备命令。')
             manifest = json.loads(state['manifest'])
-            documents = {r['id']:dict(r) for r in c.execute('SELECT * FROM documents WHERE enabled=1 ORDER BY id')}
+            documents = eligible_documents(c)
             tables = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             revisions = dict(c.execute('SELECT document_id,revision FROM document_status_state')) if 'document_status_state' in tables else {}
             for document in documents.values():
@@ -217,28 +464,42 @@ def _load_snapshot(db_path, *, validate_documents=True, include_corpus=True):
             all_rows = c.execute('SELECT * FROM chunks ORDER BY id').fetchall()
             if chunk_checksum(all_rows) != state['checksum']:
                 raise IndexUnavailable('检索索引完整性检查失败，请重建索引。')
-            rows = [dict(r) for r in all_rows if r['document_id'] in documents]
+            if validate_scope and set(manifest) != {str(key) for key in documents}:
+                raise IndexUnavailable('资料范围已变化，请重建索引。')
+            rows = [dict(r) for r in all_rows if r['document_id'] in documents
+                    and r['document_fingerprint'] == documents[r['document_id']]['content_fingerprint']]
             corpus = [json.loads(r['tokens_json']) for r in rows] if include_corpus else []
     except (sqlite3.Error, json.JSONDecodeError, TypeError) as error:
         raise IndexUnavailable('无法读取检索索引，请检查本地存储并重建索引。') from error
     return dict(state),documents,rows,corpus
 
 
-def load_snapshot(db_path):
-    return _load_snapshot(db_path)
+def load_snapshot(db_path, *, validate_scope=False):
+    return _load_snapshot(db_path, validate_scope=validate_scope)
 
 
 _history_evidence = ContextVar('history_evidence', default=None)
 
 
 @contextmanager
-def history_evidence_scope():
-    """Reuse validation work only within one history GET, never inference or later GETs."""
+def evidence_validation_scope():
+    """Share checks inside one synchronous local phase, never across model waits.
+
+    A fresh phase reloads index state/checksum and checks the cited originals.
+    Sending evidence and validating a returned answer must use separate phases.
+    """
     token = _history_evidence.set({})
     try:
         yield
     finally:
         _history_evidence.reset(token)
+
+
+@contextmanager
+def history_evidence_scope():
+    """Reuse checks within one history GET; the next GET starts fresh."""
+    with evidence_validation_scope():
+        yield
 
 
 def _evidence_snapshot(evidence, db_path):
@@ -285,7 +546,9 @@ def validate_evidence(evidence, db_path=DEFAULT_DB_PATH):
 
 def make_hit(row,document,score,db_path=None):
     from security.data_domains import stamp
+    from ingestion.notice_cleaning import for_document
     return {'chunk_id':row['id'],'document_id':document['id'],'title':document['title'],
+            'document_metadata':for_document(document).metadata,
             **(stamp(db_path) if db_path is not None else {}),
             'status_revision':document.get('status_revision',0),
             'url':document['url'],'published_at':document['published_at'],'collected_at':document['collected_at'],
@@ -333,6 +596,67 @@ def semantic_relevant(query,row,document,similarity,threshold,rare_anchors):
     return similarity>=effective and (bool(anchors or facet) or similarity>=min(0.70,threshold+0.12))
 
 
+def _hard_filter_reason(row, document, query, years, codes, requested_year) -> str | None:
+    """Topic/scope guards that reject a chunk before scoring; returns the reason or None."""
+    context = row['body'] + ' ' + row['locator'] + ' ' + row['context']
+    if any(topic in query and topic not in document['title'] + ' ' + context
+           for topic in ('宿舍','空调','电费','食堂','猫咖','火星','图书馆')):
+        return 'topic_mismatch'
+    if not evidence_facet(query, row['body'] + ' ' + row['context']):
+        return 'evidence_facet'
+    if requested_year and admission_year(document['title']) != requested_year:
+        return 'requested_year'
+    if any(year not in document['title'] + context for year in years):
+        return 'query_year'
+    if ('图书馆' in query and not years and re.search(r'开放|开馆|开放时间|几点|营业', query)
+            and re.search(r'20\d{2}', document['title']) and int(re.search(r'20\d{2}', document['title'])[0]) < 2025):
+        return 'old_library_notice'  # A dated historic notice is not evidence of current library hours.
+    if any(code not in document['title'] + context for code in codes):
+        return 'code'
+    if any(scope in query and scope not in document['title'] + context
+           for scope in ['黑龙江','中国建筑科学研究院','中国航空工业规划设计研究院']):
+        return 'scope'
+    if '1105' in query and '1105' not in document['title'] + context:
+        return '1105'
+    if '非全日制' in query and '非全日制' not in context:
+        return 'part_time'
+    if '全日制' in query and '非全日制' not in query and '全日制' not in context.replace('非全日制',''):
+        return 'full_time'
+    if '非应届' in query and '非应届' not in context:
+        return 'not_fresh_graduate'
+    if re.search(r'不是(?:应届|全日制)|不属于(?:应届|全日制)', query) and '非应届' not in context and '非全日制' not in context:
+        return 'negated_status'
+    if '不需要报名' in query and not re.search(r'不需要报名|无需报名|免于报名', context):
+        return 'no_enrollment_needed'
+    if ('未就业' in query or '未毕业' in query) and not any(term in context for term in ('未就业','未毕业','尚未毕业')):
+        return 'not_employed'
+    if '应届' in query and '非应届' not in query and '应届' not in context.replace('非应届',''):
+        return 'fresh_graduate'
+    if (re.search(r'地址|校址|在哪[里儿]', query) and '通讯地址' in row['body']
+            and not re.search(r'通讯|办公室', query)):
+        return 'correspondence_address'  # An office's correspondence address is not campus-location evidence.
+    if re.search(r'报名|网报', query) and any(t in query for t in ['时间','何时','什么时候','截止','哪天','起止','啥时候','几点']):
+        if not re.search(r'报名时间|报名.{0,6}截止|截止.{0,6}报名', row['body']):
+            return 'enrollment_time_window'
+        if not re.search(r'20\d{2}年|\d{1,2}[：:]\d{2}', row['body']):
+            return 'enrollment_time_value'
+    if '报考条件' in query and '报考' not in row['body'] and '四、报考条件' not in row['locator']:
+        return 'admission_condition'
+    return False
+
+
+def _scoring_terms(indexed_terms, vocab):
+    """Extend BM25 scoring terms with curated paraphrases; coverage stays on the raw query."""
+    if not SYNONYMS_ENABLED:
+        return set(indexed_terms)
+    expanded = set(indexed_terms)
+    for term in indexed_terms:
+        for synonym in SYNONYM_MAP.get(term, ()):
+            if synonym in vocab:
+                expanded.add(synonym)
+    return expanded
+
+
 def search(query: str, db_path: Path = DEFAULT_DB_PATH, limit: int = 5, *, embedding_client=None) -> dict:
     query=query.strip()
     if not query or len(query)>1000 or not 1<=limit<=5:
@@ -352,8 +676,14 @@ def search(query: str, db_path: Path = DEFAULT_DB_PATH, limit: int = 5, *, embed
     requested_year = int(cohort[1]) if cohort else None
     if requested_year and not any(admission_year(d['title']) == requested_year for d in documents.values()):
         return no_results(original_query,built_at,'当前收录资料未覆盖所问招生年度，未找到相关依据。')
+    from retrieval import media_caption_index
+    media_notes = media_caption_index.chunk_notes_map(db_path, documents, rows)
+    search_corpus = [
+        doc_tokens + tokens(' '.join(media_notes[row['id']])) if row['id'] in media_notes else doc_tokens
+        for row, doc_tokens in zip(rows, corpus)
+    ]
     terms = set(tokens(query))
-    vocab = {term for doc in corpus for term in doc}
+    vocab = {term for doc in search_corpus for term in doc}
     if not rows:
         return no_results(original_query,built_at)
     # Unknown conversational words must not switch BM25 off for every known term.
@@ -362,76 +692,61 @@ def search(query: str, db_path: Path = DEFAULT_DB_PATH, limit: int = 5, *, embed
     # Preserve distinctive quoted/topic names such as a file's unique verification phrase.
     # Generic conversational terms cannot stand in for a rarer explicit subject in the same query.
     generic={'内容','资料','文件','文档','说明','相关','具体','提到','查找','查询','核验','目录','档案','时间','开始','结束','通知'}
-    rare_anchors={t for t in terms & vocab if t not in generic and sum(t in ts for ts in corpus)<=2}
-    scores = BM25Plus(corpus).get_scores(sorted(indexed_terms)) if lexical_valid else [0]*len(rows)
+    rare_anchors={t for t in terms & vocab if t not in generic and sum(t in ts for ts in search_corpus)<=2}
+    scoring_terms = _scoring_terms(indexed_terms, vocab)
+    scores = BM25Plus(search_corpus).get_scores(sorted(scoring_terms)) if lexical_valid else [0]*len(rows)
     semantic, usage, reason = {}, {}, None
     try:
         semantic,usage=semantic_scores(original_query,db_path,rows,state['checksum'],embedding_client)
         threshold=(embedding_client or EmbeddingClient()).settings.min_similarity
+        if media_notes:
+            for cid, sim in media_caption_index.cloud_dense_chunk_scores(db_path, original_query, documents, rows, client=embedding_client).items():
+                if sim > semantic.get(cid, -1.0):
+                    semantic[cid] = sim
     except (EmbeddingError,sqlite3.Error,OSError,DomainDenied) as error:
         reason=getattr(error,'code','embedding_storage_unavailable')
         threshold=1.0
-    lexical, dense = [], []
-    for row, doc_tokens, score in zip(rows, corpus, scores):
-        document = documents[row['document_id']]
-        context = row['body'] + ' ' + row['locator'] + ' ' + row['context']
-        if any(topic in query and topic not in document['title'] + ' ' + context
-               for topic in ('宿舍','空调','电费','食堂','猫咖','火星','图书馆')):
-            continue
-        if not evidence_facet(query,row['body']+' '+row['context']):
-            continue
-        if requested_year and admission_year(document['title']) != requested_year:
-            continue
-        if any(year not in document['title'] + context for year in years):
-            continue
-        if ('图书馆' in query and not years and re.search(r'开放|开馆|开放时间|几点|营业',query)
-                and re.search(r'20\d{2}',document['title']) and int(re.search(r'20\d{2}',document['title'])[0]) < 2025):
-            continue  # A dated historic notice is not evidence of current library hours.
-        if any(code not in document['title'] + context for code in codes):
-            continue
-        if any(scope in query and scope not in document['title'] + context
-               for scope in ['黑龙江','中国建筑科学研究院','中国航空工业规划设计研究院']):
-            continue
-        if '1105' in query and '1105' not in document['title'] + context:
-            continue
-        if '非全日制' in query and '非全日制' not in context:
-            continue
-        if '全日制' in query and '非全日制' not in query and '全日制' not in context.replace('非全日制',''):
-            continue
-        if '非应届' in query and '非应届' not in context:
-            continue
-        if re.search(r'不是(?:应届|全日制)|不属于(?:应届|全日制)',query) and '非应届' not in context and '非全日制' not in context:
-            continue
-        if '不需要报名' in query and not re.search(r'不需要报名|无需报名|免于报名',context):
-            continue
-        if ('未就业' in query or '未毕业' in query) and not any(term in context for term in ('未就业','未毕业','尚未毕业')):
-            continue
-        if '应届' in query and '非应届' not in query and '应届' not in context.replace('非应届',''):
-            continue
-        if (re.search(r'地址|校址|在哪[里儿]',query) and '通讯地址' in row['body']
-                and not re.search(r'通讯|办公室',query)):
-            continue  # An office's correspondence address is not campus-location evidence.
-        if re.search(r'报名|网报',query) and any(t in query for t in ['时间','何时','什么时候','截止','哪天','起止','啥时候','几点']):
-            if not re.search(r'报名时间|报名.{0,6}截止|截止.{0,6}报名',row['body']):
-                continue
-            if not re.search(r'20\d{2}年|\d{1,2}[：:]\d{2}',row['body']):
-                continue
-        if '报考条件' in query and '报考' not in row['body'] and '四、报考条件' not in row['locator']:
-            continue
-        # Admissions scope can be established by the actual document title, not
-        # publication time. Unknown topics still fail the vocabulary guard above.
-        matched = indexed_terms.intersection(doc_tokens + tokens(document['title']))
-        # Measure coverage only over indexed query terms. OOV paraphrases do not
-        # veto valid BM25 hits; source and annual/object filters above still apply.
-        subject_ok=not rare_anchors or flexible_facet(query) or rare_anchors.intersection(tokens(row['body']+' '+row['context']))
-        required=max(1,math.ceil(len(indexed_terms)*0.5))
-        if lexical_valid and subject_ok and len(matched)>=required and indexed_terms.intersection(tokens(row['body'])):
-            lexical.append((row,float(score)))
-        similarity=semantic.get(row['id'],-1)
-        if semantic_relevant(query,row,document,similarity,threshold,rare_anchors):
-            dense.append((row,similarity))
-    lexical.sort(key=lambda x:(-x[1],x[0]['id']))
-    dense.sort(key=lambda x:(-x[1],x[0]['id']))
+    def _rank(relax: frozenset[str]):
+        lexical_part, dense_part, relaxed = [], [], {}
+        for row, doc_tokens, score in zip(rows, search_corpus, scores):
+            document = documents[row['document_id']]
+            notes = media_notes.get(row['id'])
+            eff_row = {**row, 'body': row['body'] + '\n' + '\n'.join(notes)} if notes else row
+            blocked = _hard_filter_reason(eff_row, document, query, years, codes, requested_year)
+            if HARD_FILTERS and blocked:
+                if blocked not in relax:
+                    continue
+                # Relaxation never admits a document whose own title contradicts the
+                # queried year: an evidence-shape gap is not a licence to mix cohorts.
+                if years and any(year not in document['title'] for year in years):
+                    continue
+            # Admissions scope can be established by the actual document title, not
+            # publication time. Unknown topics still fail the vocabulary guard above.
+            matched = indexed_terms.intersection(doc_tokens + tokens(document['title']))
+            # Measure coverage only over indexed query terms. OOV paraphrases do not
+            # veto valid BM25 hits; source and annual/object filters above still apply.
+            subject_ok=not rare_anchors or flexible_facet(query) or rare_anchors.intersection(tokens(eff_row['body']+' '+row['context']))
+            coverage_ratio=COVERAGE_RATIO
+            required=max(1,math.ceil(len(indexed_terms)*coverage_ratio)) if coverage_ratio>0 else 0
+            if lexical_valid and subject_ok and len(matched)>=required and indexed_terms.intersection(tokens(eff_row['body'])):
+                lexical_part.append((row,float(score)))
+                if blocked:
+                    relaxed[row['id']]=blocked
+            similarity=semantic.get(row['id'],-1)
+            if semantic_relevant(query,eff_row,document,similarity,threshold,rare_anchors):
+                dense_part.append((row,similarity))
+        lexical_part.sort(key=lambda x:(-x[1],x[0]['id']))
+        dense_part.sort(key=lambda x:(-x[1],x[0]['id']))
+        return lexical_part, dense_part, relaxed
+
+    lexical, dense, relaxed_filters = _rank(frozenset())
+    relaxation = {'applied': False, 'reasons': [], 'hits': 0}
+    if HARD_FILTERS and not lexical and not dense:
+        wants_attribute = bool(ATTRIBUTE_QUERY.search(query))
+        if RELAX_ON_EMPTY or (RELAX_ATTRIBUTE and wants_attribute):
+            lexical, dense, relaxed_filters = _rank(RELAXABLE_REASONS)
+            relaxation = {'applied': bool(relaxed_filters), 'hits': len(relaxed_filters),
+                          'reasons': sorted(set(relaxed_filters.values()))}
     fused={}
     for route in (lexical[:20],dense[:20]):
         for rank,(row,_) in enumerate(route,1):
@@ -439,13 +754,21 @@ def search(query: str, db_path: Path = DEFAULT_DB_PATH, limit: int = 5, *, embed
             if key not in fused:fused[key]=[row,0.0]
             fused[key][1]+=1/(60+rank)
     candidates=sorted(fused.values(),key=lambda x:(-x[1],x[0]['id']))
-    hits=[make_hit(row,documents[row['document_id']],score,db_path) for row,score in candidates[:limit]]
+    hits=[]
+    for row,score in candidates[:limit]:
+        hit=make_hit(row,documents[row['document_id']],score,db_path)
+        if row['id'] in relaxed_filters:
+            hit['relaxed_filter']=relaxed_filters[row['id']]
+        hits.append(hit)
     result=({'kind':'retrieval','status':'ok','query':original_query,'message':'以下仅为已收录资料中的检索依据，请核对年度、对象及原文。','indexed_at':built_at,'hits':hits}
             if hits else no_results(original_query,built_at))
     m62_unauthorized = (os.environ.get('BJUT_M62_REAL_MODE','').lower() == 'true'
                         and os.environ.get('BJUT_M62_PROVIDER_AUTHORIZED','').lower() != 'true')
     status = 'm62_authorization_required' if m62_unauthorized else reason or 'ready'
     result.update(retrieval_mode='hybrid' if reason is None else 'bm25',embedding_status=status,embedding_usage=usage)
+    result['relaxation']=relaxation
+    if relaxation['applied']:
+        result['message']+=' 严格条件下无结果，已按受控规则放宽证据形态过滤；请核对原文是否直接支持结论。'
     if m62_unauthorized:
         result['message'] += ' M6.2真实请求未授权，本次仅展示本地BM25检索依据。'
     elif reason=='space_egress_denied':

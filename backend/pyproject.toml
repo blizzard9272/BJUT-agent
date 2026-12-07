@@ -24,3 +24,8 @@ dependencies = {file = ["requirements.txt"]}
 
 [tool.fastapi]
 entrypoint = "main:create_app"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+norecursedirs = ["_output", "__pycache__", ".venv"]
+pythonpath = ["src", "../scripts/ops"]
